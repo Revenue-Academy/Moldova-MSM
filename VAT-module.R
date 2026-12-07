@@ -1,3 +1,4 @@
+# -*- coding: UTF-8 -*-
 # =============================================================================
 # VAT-module.R
 # VAT POLICY SIMULATOR - SHINY APP (BAU vs REFORM) | Version 1.2 illustrative prototype
@@ -615,7 +616,7 @@ vat_bulk_plan <- function(tabs, baseline, schedule, year, rules, include_special
 # Step2.1 VAT display helpers (do not modify stored schedule values) ----
 vat_display_number <- function(x, signed = FALSE, suffix = "", digits = 6L) {
   x <- suppressWarnings(as.numeric(x))
-  out <- rep("â", length(x))
+  out <- rep("N/A", length(x))
   ok <- is.finite(x)
   if (!any(ok)) return(out)
   y <- round(x[ok], digits)
@@ -851,7 +852,7 @@ vat_import_policy_report <- function(d, baseline) {
   if (!length(ix)) return(result)
   division <- vat_import_division(d[ix, , drop = FALSE])
   group <- as.character(d$reform_group[ix])
-  group[is.na(group)] <- "â"
+  group[is.na(group)] <- "N/A"
   labels <- c(vat_rate_reform = "VAT rate", reform_threshold = "Threshold (kWh/month)",
               vat_rate_reform_above_threshold = "VAT rate above threshold")
   details <- lapply(vat_scenario_fields, function(f) {
@@ -1542,7 +1543,7 @@ ui <- dashboardPage(
                              tags$span(style = "color:#16875b;font-weight:600;", "Green: favourable"), " | ",
                              tags$span(style = "color:#b45339;font-weight:600;", "Red: adverse"), " | ",
                              tags$span(style = "color:#64748b;font-weight:600;", "Grey: no change / unavailable"),
-                             " â distributional and household tax burden perspective; not an overall fiscal assessment."),
+                             " \u2014 distributional and household tax burden perspective; not an overall fiscal assessment."),
                            DTOutput("indices_tbl"))),
               fluidRow(box(width = 12, title = "Lorenz and VAT concentration curves", status = "primary",
                            p(class = "subtle-note", "Ranked by gross equivalised expenditure; individual population weights and the same household sample as the distributional indices. VAT curves are omitted if their total is zero or unavailable."),
@@ -2026,7 +2027,7 @@ server <- function(input, output, session) {
         r_y <- vat_scenario_rates(effective_tabs[[as.character(yy)]])
         
         progress(5 + 80 * (i - 1) / length(years),
-                 paste("Simulating", yy, "- VAT, energy and distribution..."))
+                 paste("Simulating", yy, "- VAT liabilities and distributional effects..."))
         # Fixed energy assumptions on both sides; only scenario VAT rules vary.
         s <- vat_simulate_year(yy, ep_sim = ep_base_law, ep_base = ep_base_law,
                                dist_params = dp, rates = r_y, vat_excel = r_y$vat_excel,
@@ -2356,7 +2357,7 @@ server <- function(input, output, session) {
     if (is.null(v)) v <- list(baseline = NA_real_, simulation = NA_real_,
                               impact = NA_real_, change_pct = NA_real_, impact_gdp_pct = NA_real_)
     fmt <- function(x, digits = 1, signed = FALSE, suffix = "") {
-      if (!is.finite(x)) return("â")
+      if (!is.finite(x)) return("N/A")
       # Avoid displaying signed zero after rounding for presentation.
       x <- round(x, digits)
       if (x == 0) x <- 0

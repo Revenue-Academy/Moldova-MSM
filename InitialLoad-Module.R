@@ -53,7 +53,9 @@ options(scipen = 999)
 
 vat_simulation_rates <- "vat_rates_baseline.xlsx"  # Data/VAT/Parameters/
 vat_input_parameters <- "vat_inputs_parameters.xlsx"    # Data/VAT/Parameters/
-vat_hbs_data         <- "hbs_2025.RData"    # Data/VAT/Raw/
+#vat_hbs_data         <- "hbs_2025.RData"    # Data/VAT/Raw/
+vat_hbs_data         <- "hbs_2025_synthetic.RData"    # Data/VAT/Raw/
+
 
 
 # Step1 PACKAGES ----
@@ -1045,11 +1047,77 @@ library(plyr)
 library(readr)
 
 # Step1 DATA PREPARATION PATH AND INPUT FILES ----
-# path2 <- paste0(path1, "/Scripts/PIT/DataPrep/")
-# setwd(path2)
-# source("DataPrep.R")
+# Detect the PIT project root independently of Part I (VAT).
+pit_find_project_root <- function() {
+  valid_root <- function(p) {
+    dir.exists(file.path(p, "Data", "PIT", "ProcessedData")) &&
+      file.exists(file.path(p, "Scripts", "PIT", "TaxCalculator.R")) &&
+      file.exists(file.path(p, "Scripts", "PIT", "TaxCalculator_IALS.R"))
+  }
+  
+  # Optional explicit override (no VAT settings required).
+  override <- Sys.getenv("PIT_MODEL_ROOT", unset = "")
+  if (nzchar(override)) {
+    p <- normalizePath(override, winslash = "/", mustWork = FALSE)
+    if (!valid_root(p)) stop("Invalid PIT_MODEL_ROOT: ", p, call. = FALSE)
+    return(p)
+  }
+  
+  # Search from a directory (or script file) upwards to the project root.
+  find_up <- function(p) {
+    if (!is.character(p) || length(p) != 1L || is.na(p) ||
+        !nzchar(p) || !file.exists(p)) return(NULL)
+    p <- normalizePath(p, winslash = "/", mustWork = TRUE)
+    if (!dir.exists(p)) p <- dirname(p)
+    repeat {
+      if (valid_root(p)) return(p)
+      parent <- dirname(p)
+      if (identical(parent, p)) return(NULL)
+      p <- parent
+    }
+  }
+  
+  # 1. Script location when using source() or sys.source().
+  for (fr in rev(sys.frames())) {
+    for (nm in c("ofile", "file")) {
+      root <- find_up(get0(nm, envir = fr, inherits = FALSE))
+      if (!is.null(root)) return(root)
+    }
+  }
+  
+  # 2. Script location when using Rscript.
+  args <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+  for (a in args) {
+    root <- find_up(sub("^--file=", "", a))
+    if (!is.null(root)) return(root)
+  }
+  
+  # 3. Active RStudio script when running selected lines / Part II only.
+  if (requireNamespace("rstudioapi", quietly = TRUE) &&
+      rstudioapi::isAvailable()) {
+    doc <- tryCatch(rstudioapi::getActiveDocumentContext()$path,
+                    error = function(e) "")
+    root <- find_up(doc)
+    if (!is.null(root)) return(root)
+  }
+  
+  # 4. Current working directory and its parents.
+  root <- find_up(getwd())
+  if (!is.null(root)) return(root)
+  
+  stop("Cannot locate the PIT project root. Expected Data/PIT/ProcessedData ",
+       "and both TaxCalculator scripts under Scripts/PIT.\n",
+       "Current working directory: ", getwd(), "\n",
+       "Open the project script in RStudio or set PIT_MODEL_ROOT.",
+       call. = FALSE)
+}
 
-setwd(path1)
+path_pit_model <- pit_find_project_root()
+setwd(path_pit_model)
+message("PIT project root: ", path_pit_model)
+
+# Optional data preparation (not run by default): Warining !! This operation can be very slow !
+source(file.path(path_pit_model, "Scripts", "PIT", "DataPrep", "DataPrep.R"))
 
 growth_factors   <- readr::read_csv("Data/PIT/ProcessedData/growth_factors.csv")
 macro_indicators <- readxl::read_excel("Data/PIT/ProcessedData/macro_indicators.xlsx")

@@ -220,94 +220,94 @@ cat("Saved:", file.path(path3_tmp, "PIT_27112026.rds"), "\n")
       
       
 # II.CET 18 --------------------------------------------------------------------
-
-      # Step1 CHECK AND LOAD REQUIRED PACKAGES ----
-      
-      required_packages <- c("readxl", "data.table", "dplyr", "tidyr")
-      
-      missing_packages <- required_packages[
-        !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
-      ]
-      
-      if (length(missing_packages) > 0) {
-        install.packages(missing_packages)
-      }
-      
-      
-      # Step2 READ CET18 2025 DATA ----
-      
-      cet_file <- file.path(path2_tmp, "CET18_2025.xlsx")
-      
-      if (!file.exists(cet_file)) {
-        stop("CET18 file not found: ", cet_file)
-      }
-      
-      CET18_2025 <- readxl::read_excel(cet_file) |>
-        data.table::as.data.table()
-      
-    
-      
-      # Step1 Check the ID column exists and how it is stored ----
-      
-      id_col <- "IDNP codificat"
-      stopifnot(id_col %in% names(CET18_2025))
-      
-      cat("Rows before:", nrow(CET18_2025), "\n")
-      cat("Class of IDNP codificat:", class(CET18_2025[[id_col]]), "\n")
-      
-      # Step2 Count exact duplicates (all columns identical) ----
-      
-      cat("Exact duplicate rows:", sum(duplicated(CET18_2025)), "\n")
-      
-      # Step3 Count IDs that appear more than once ----
-      
-      cat("Rows whose ID appears more than once:",
-          sum(duplicated(CET18_2025, by = id_col) |
-                duplicated(CET18_2025, by = id_col, fromLast = TRUE)), "\n")
-      
-      cat("Rows that repeat an ID already seen earlier:",
-          sum(duplicated(CET18_2025, by = id_col)), "\n")
-      
-      # Step4 Inspect repeated IDs before deleting anything ----
-      
-      repeated_ids <- CET18_2025[
-        , if (.N > 1L) .SD, by = id_col
-      ]
-      #View(head(repeated_ids, 200))
-      
-      # Step5 Remove exact duplicates only (safe) ----
-      
-      CET18_2025 <- unique(CET18_2025)
-      cat("Rows after removing exact duplicates:", nrow(CET18_2025), "\n")
-      
-      
-      # Step6 Remove rows with missing IDNP (cannot be matched to taxpayers) ----
-      
-      n_before_na <- nrow(CET18_2025)
-      CET18_2025 <- CET18_2025[!is.na(CET18_2025[[id_col]])]
-      cat("Rows with missing IDNP removed:", n_before_na - nrow(CET18_2025), "\n")
-      cat("Rows after removing missing IDNP:", nrow(CET18_2025), "\n")
-      
-      
-
-      
-      saveRDS(
-        CET18_2025,
-        file = file.path(path3_tmp, "CET18_27112026.rds")
-      )
-      
-      
-      # output_file <- file.path(path1, "Data", "CET18_27112026.rds")
+      # 
+      # # Step1 CHECK AND LOAD REQUIRED PACKAGES ----
+      # 
+      # required_packages <- c("readxl", "data.table", "dplyr", "tidyr")
+      # 
+      # missing_packages <- required_packages[
+      #   !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+      # ]
+      # 
+      # if (length(missing_packages) > 0) {
+      #   install.packages(missing_packages)
+      # }
+      # 
+      # 
+      # # Step2 READ CET18 2025 DATA ----
+      # 
+      # cet_file <- file.path(path2_tmp, "CET18_2025.xlsx")
+      # 
+      # if (!file.exists(cet_file)) {
+      #   stop("CET18 file not found: ", cet_file)
+      # }
+      # 
+      # CET18_2025 <- readxl::read_excel(cet_file) |>
+      #   data.table::as.data.table()
+      # 
+      # 
+      # 
+      # # Step1 Check the ID column exists and how it is stored ----
+      # 
+      # id_col <- "IDNP codificat"
+      # stopifnot(id_col %in% names(CET18_2025))
+      # 
+      # cat("Rows before:", nrow(CET18_2025), "\n")
+      # cat("Class of IDNP codificat:", class(CET18_2025[[id_col]]), "\n")
+      # 
+      # # Step2 Count exact duplicates (all columns identical) ----
+      # 
+      # cat("Exact duplicate rows:", sum(duplicated(CET18_2025)), "\n")
+      # 
+      # # Step3 Count IDs that appear more than once ----
+      # 
+      # cat("Rows whose ID appears more than once:",
+      #     sum(duplicated(CET18_2025, by = id_col) |
+      #           duplicated(CET18_2025, by = id_col, fromLast = TRUE)), "\n")
+      # 
+      # cat("Rows that repeat an ID already seen earlier:",
+      #     sum(duplicated(CET18_2025, by = id_col)), "\n")
+      # 
+      # # Step4 Inspect repeated IDs before deleting anything ----
+      # 
+      # repeated_ids <- CET18_2025[
+      #   , if (.N > 1L) .SD, by = id_col
+      # ]
+      # #View(head(repeated_ids, 200))
+      # 
+      # # Step5 Remove exact duplicates only (safe) ----
+      # 
+      # CET18_2025 <- unique(CET18_2025)
+      # cat("Rows after removing exact duplicates:", nrow(CET18_2025), "\n")
+      # 
+      # 
+      # # Step6 Remove rows with missing IDNP (cannot be matched to taxpayers) ----
+      # 
+      # n_before_na <- nrow(CET18_2025)
+      # CET18_2025 <- CET18_2025[!is.na(CET18_2025[[id_col]])]
+      # cat("Rows with missing IDNP removed:", n_before_na - nrow(CET18_2025), "\n")
+      # cat("Rows after removing missing IDNP:", nrow(CET18_2025), "\n")
+      # 
+      # 
+      # 
       # 
       # saveRDS(
-      #   form_CET18_final,
-      #   file = output_file
+      #   CET18_2025,
+      #   file = file.path(path3_tmp, "CET18_27112026.rds")
       # )
       # 
-      # message("Saved output to: ", output_file)
-     
-      
-      # Step15 REMOVE TEMPORARY OBJECTS ----
+      # 
+      # # output_file <- file.path(path1, "Data", "CET18_27112026.rds")
+      # # 
+      # # saveRDS(
+      # #   form_CET18_final,
+      # #   file = output_file
+      # # )
+      # # 
+      # # message("Saved output to: ", output_file)
+      # 
+      # 
+      # # Step15 REMOVE TEMPORARY OBJECTS ----
       
       keep_objects <- c("path1", "path2")
       rm(list = setdiff(ls(), keep_objects))
