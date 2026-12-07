@@ -1,2 +1,0 @@
-# moldova
-Moldova MSM model

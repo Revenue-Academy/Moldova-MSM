@@ -1,1833 +1,565 @@
-# 04_pit_final_combine.R ----------------------------------------------------
-# Final combined PIT progression script
-# Fast data.table version
-# Keeps old objects from Scripts 1, 2, and 3 unchanged
-#
-# Final outputs:
-#   merged_PIT_BU_SIM_final
-#   pit_summary_df_final
-#   merged_PIT_BU_SIM
-#   pit_summary_df
-#   PIT_BU_dt
-#   PIT_SIM_dt
-#   PIT_BU_selected
-#   PIT_SIM_selected
+# Calc-AggregationOfData.R ----
 
-library(data.table)
-library(dplyr)
-library(tidyr)
 
-setDTthreads(threads = 8)
-
-# 0. Clean old function definitions -----------------------------------------
-
-rm(list = intersect(
-  c(
-    "prepare_block",
-    "prepare_block_fast",
-    "combine_three_blocks_fast",
-    "combine_pit_one_scenario",
-    "combine_pit_list",
-    "summarize_combined_pit",
-    "make_combined_microdata",
-    "calc_decile_percentile_fun"
-  ),
-  ls()
-))
-
-# I. Required helper checks --------------------------------------------------
-
-required_helpers <- c(
-  "get_param_fun",
-  "get_params_for_year",
-  "calc_progressive_tax",
-  "get_scenario_df",
-  "add_missing_numeric_cols"
-)
-
-missing_helpers <- required_helpers[!vapply(required_helpers, exists, logical(1))]
-
-if (length(missing_helpers) > 0) {
-  stop(
-    paste0(
-      "Missing helper function(s). Please run Script 1 first: ",
-      paste(missing_helpers, collapse = ", ")
-    )
-  )
-}
-
-# II. Forecast horizon and scenarios ----------------------------------------
-
-if (!exists("forecast_horizon")) {
+local({
   
-  if (!exists("dt1")) {
-    stop("forecast_horizon does not exist and dt1 is not available to recreate it.")
+  suppressPackageStartupMessages({
+    library(data.table)
+  })
+  
+  `%||%` <- function(x, y) if (is.null(x) || length(x) == 0L || is.na(x[1])) y else x
+  
+  options(scipen = 999)
+  
+  # Step1 SAFETY LOADER ----
+  if (!exists("PIT_FAST_YEAR", envir = .GlobalEnv)) {
+    sim_yr_safe <- as.character(
+      tryCatch(get("SimulationYear", envir = .GlobalEnv),
+               error = function(e) names(PIT_CACHE$fast_year_files)[1])
+    )
+    load(PIT_CACHE$fast_year_files[[sim_yr_safe]])
+    message("Safety loader: PIT_FAST_YEAR reloaded for year ", sim_yr_safe)
+  }
+  if (!exists("PIT_taxpayer_wide_dt", envir = .GlobalEnv)) {
+    stop("PIT_taxpayer_wide_dt missing - simulation did not complete. Re-run simulation.")
   }
   
-  base_year <- unique(dt1$Year)[1]
-  end_year <- base_year + 4
-  forecast_horizon <- seq(base_year, end_year)
-}
-
-if (!exists("scenario_years")) {
-  scenario_years <- forecast_horizon
-}
-
-if (!exists("scenarios")) {
-  scenarios <- c("t0", "t1", "t2", "t3", "t4")
-}
-
-if (length(scenarios) != length(forecast_horizon)) {
-  stop("Length of scenarios must equal length of forecast_horizon.")
-}
-
-# III. Check required input objects -----------------------------------------
-
-required_objects <- c(
-  "PIT_BU_list1_all",
-  "PIT_BU_list2_all",
-  "PIT_BU_list3_all",
-  "PIT_SIM_list1_all",
-  "PIT_SIM_list2_all",
-  "PIT_SIM_list3_all",
-  "pit_simulation_parameters_raw",
-  "pit_simulation_parameters_updated",
-  "MACRO_FISCAL_INDICATORS",
-  "SimulationYear"
-)
-
-missing_objects <- required_objects[!vapply(required_objects, exists, logical(1))]
-
-if (length(missing_objects) > 0) {
-  stop(
-    paste0(
-      "Missing required object(s): ",
-      paste(missing_objects, collapse = ", ")
-    )
-  )
-}
-
-pit_simulation_parameters_raw <- as.data.table(pit_simulation_parameters_raw)
-pit_simulation_parameters_updated <- as.data.table(pit_simulation_parameters_updated)
-
-if (!all(forecast_horizon %in% pit_simulation_parameters_raw$Year)) {
-  missing_years_raw <- setdiff(forecast_horizon, pit_simulation_parameters_raw$Year)
-  stop(
-    paste0(
-      "pit_simulation_parameters_raw is missing year(s): ",
-      paste(missing_years_raw, collapse = ", ")
-    )
-  )
-}
-
-if (!all(forecast_horizon %in% pit_simulation_parameters_updated$Year)) {
-  missing_years_updated <- setdiff(forecast_horizon, pit_simulation_parameters_updated$Year)
-  stop(
-    paste0(
-      "pit_simulation_parameters_updated is missing year(s): ",
-      paste(missing_years_updated, collapse = ", ")
-    )
-  )
-}
-
-# IV. CET-18 component names -------------------------------------------------
-
-cet18_wage_component_cols <- c(
-  "wages",
-  "wages_abroad"
-)
-
-cet18_inv_component_cols <- c(
-  "capital_gains",
-  "dividends",
-  "interest",
-  "royality",
-  "other_investment_income",
-  "leasing_operations_abroad",
-  "capital_gains_abroad",
-  "interest_abroad",
-  "royalty_abroad",
-  "other_income_abroad",
-  "dividends_abroad"
-)
-
-cet18_component_cols <- c(
-  cet18_wage_component_cols,
-  cet18_inv_component_cols
-)
-
-# V. Helper: aggregate one PIT block by taxpayer ----------------------------
-
-prepare_block_fast <- function(dt, needed_cols, prefix) {
+  data.table::setDTthreads(max(1L, parallel::detectCores(logical = TRUE) - 1L))
   
-  dt <- as.data.table(dt)
+  AGGREGATION_START_TIME <- Sys.time()
+  assign("SimulationRunID", paste0(format(Sys.time(), "%Y%m%d_%H%M%OS3"), "_", sample.int(1000000000L, 1L)), envir = .GlobalEnv)
+  SimulationRunID <- get("SimulationRunID", envir = .GlobalEnv)
   
-  if (!"cod_fiscal" %in% names(dt)) {
-    stop("cod_fiscal is missing in ", prefix, " block.")
+  message("============================================================")
+  message("Calc-AggregationOfData v12 (multi-year microsimulation, IALS21 only) started. Run ID: ", SimulationRunID)
+  message("Start time: ", format(AGGREGATION_START_TIME, "%Y-%m-%d %H:%M:%OS3"))
+  message("============================================================")
+  
+  to_numeric_fast <- function(x) {
+    if (is.numeric(x)) return(as.numeric(x))
+    if (is.factor(x)) x <- as.character(x)
+    if (is.logical(x)) return(as.numeric(x))
+    if (inherits(x, "integer64")) return(as.numeric(x))
+    x <- as.character(x)
+    x <- trimws(x)
+    x <- gsub("%", "", x, fixed = TRUE)
+    x <- gsub(",", "", x, fixed = TRUE)
+    x <- gsub(" ", "", x, fixed = TRUE)
+    suppressWarnings(as.numeric(x))
   }
   
-  dt[, cod_fiscal := as.character(cod_fiscal)]
+  safe_round  <- function(x, digits = 2) round(to_numeric_fast(x), digits)
+  safe_divide <- function(num, den) data.table::fifelse(is.na(den) | den == 0, NA_real_, num / den)
   
-  for (cc in needed_cols) {
-    if (!cc %in% names(dt)) {
-      dt[, (cc) := 0]
-    }
+  unweighted_gini <- function(x) {
+    x <- to_numeric_fast(x)
+    x <- x[is.finite(x) & !is.na(x)]
+    n <- length(x)
+    if (n == 0L) return(NA_real_)
+    if (sum(x) == 0) return(0)
+    x <- sort(pmax(x, 0))
+    (2 * sum(seq_len(n) * x) / (n * sum(x))) - (n + 1) / n
   }
   
-  keep_cols <- c("cod_fiscal", needed_cols)
-  dt <- dt[, ..keep_cols]
-  
-  for (cc in needed_cols) {
-    dt[, (cc) := suppressWarnings(as.numeric(get(cc)))]
-    dt[is.na(get(cc)), (cc) := 0]
-  }
-  
-  ids <- unique(dt$cod_fiscal)
-  
-  id_map <- data.table(
-    cod_fiscal = ids,
-    tp_id = seq_along(ids)
+  old_outputs <- c(
+    "merged_PIT_BU_SIM", "merged_PIT_BU_SIM_final", "merged_PIT_BU_SIM_fast", "SimulationRunID",
+    "pit_summary_df", "pit_summary_df_final",
+    "pit_decile_distribution_bu_sim", "pit_decile_distribution_bu_sim_raw",
+    "pit_centile_distribution_bu_sim", "pit_result_bins_bu_sub", "pit_result_bins_sim_sub",
+    "re_effects_final", "structure_gross_inc", "structure_pit", "long_df", "long_df_pit",
+    "aggregation_elapsed_seconds", "aggregation_finished_at",
+    "PIT_memory_summary_after_cleanup", "etr_chart_ymax"
   )
   
-  dt[, tp_id := match(cod_fiscal, id_map$cod_fiscal)]
+  rm(list = intersect(old_outputs, ls(envir = .GlobalEnv)), envir = .GlobalEnv)
+  gc(FALSE)
   
-  sum_cols <- setdiff(needed_cols, "weight")
+  DT <- data.table::as.data.table(get("PIT_taxpayer_wide_dt", envir = .GlobalEnv))
   
-  out_sum <- dt[
-    ,
-    lapply(.SD, sum, na.rm = TRUE),
-    by = tp_id,
-    .SDcols = sum_cols
-  ]
-  
-  out_weight <- dt[
-    ,
-    .(
-      weight = max(weight, na.rm = TRUE)
-    ),
-    by = tp_id
-  ]
-  
-  out <- out_sum[out_weight, on = "tp_id"]
-  
-  out[is.infinite(weight) | is.na(weight), weight := 0]
-  
-  out <- id_map[out, on = "tp_id"]
-  
-  old_names <- setdiff(names(out), c("cod_fiscal", "tp_id"))
-  new_names <- paste0(old_names, "_", prefix)
-  
-  setnames(out, old_names, new_names)
-  
-  out[]
-}
-
-# VI. Helper: combine three prepared blocks ---------------------------------
-
-combine_three_blocks_fast <- function(wage_dt, inv_dt, bus_dt) {
-  
-  wage_dt <- as.data.table(wage_dt)
-  inv_dt  <- as.data.table(inv_dt)
-  bus_dt  <- as.data.table(bus_dt)
-  
-  all_ids <- unique(c(
-    wage_dt$cod_fiscal,
-    inv_dt$cod_fiscal,
-    bus_dt$cod_fiscal
-  ))
-  
-  out <- data.table(
-    cod_fiscal = as.character(all_ids)
-  )
-  
-  add_block <- function(out, block_dt) {
-    
-    block_dt <- as.data.table(block_dt)
-    
-    block_cols <- setdiff(names(block_dt), c("cod_fiscal", "tp_id"))
-    
-    idx <- match(out$cod_fiscal, block_dt$cod_fiscal)
-    
-    for (cc in block_cols) {
-      vals <- rep(0, nrow(out))
-      hit <- !is.na(idx)
-      vals[hit] <- block_dt[[cc]][idx[hit]]
-      out[, (cc) := vals]
-    }
-    
-    out
-  }
-  
-  out <- add_block(out, wage_dt)
-  out <- add_block(out, inv_dt)
-  out <- add_block(out, bus_dt)
-  
-  out[]
-}
-
-# VII. Combine one scenario --------------------------------------------------
-
-combine_pit_one_scenario <- function(wage_dt,
-                                     inv_dt,
-                                     bus_dt,
-                                     params_dt,
-                                     scenario_name,
-                                     year_i) {
-  
-  params_dt <- as.data.table(params_dt)
-  
-  rate1 <- get_param_fun(params_dt, "rate1")
-  rate2 <- get_param_fun(params_dt, "rate2")
-  rate3 <- get_param_fun(params_dt, "rate3")
-  rate4 <- get_param_fun(params_dt, "rate4")
-  
-  tbrk1 <- get_param_fun(params_dt, "tbrk1")
-  tbrk2 <- get_param_fun(params_dt, "tbrk2")
-  tbrk3 <- get_param_fun(params_dt, "tbrk3")
-  
-  toggle_progression_wages <- get_param_fun(params_dt, "toggle_progression_wages")
-  toggle_progression_all   <- get_param_fun(params_dt, "toggle_progression_all")
-  
-  wage_needed <- c(
-    "wage_base_prog",
-    "pit_wage_flat",
-    "pit_wage_prog_standalone",
-    "weight"
-  )
-  
-  inv_needed <- c(
-    "inv_base_prog",
-    "pit_inv_flat",
-    "pit_inv_prog_standalone",
-    "weight"
-  )
-  
-  bus_needed <- c(
-    "bus_base_prog",
-    "pit_bus_flat",
-    "pit_bus_prog_standalone",
-    "pit_cet18",
-    cet18_component_cols,
-    "weight"
-  )
-  
-  wage_dt_prepared <- prepare_block_fast(
-    dt = wage_dt,
-    needed_cols = wage_needed,
-    prefix = "wage"
-  )
-  
-  inv_dt_prepared <- prepare_block_fast(
-    dt = inv_dt,
-    needed_cols = inv_needed,
-    prefix = "inv"
-  )
-  
-  bus_dt_prepared <- prepare_block_fast(
-    dt = bus_dt,
-    needed_cols = bus_needed,
-    prefix = "bus"
-  )
-  
-  out <- combine_three_blocks_fast(
-    wage_dt = wage_dt_prepared,
-    inv_dt  = inv_dt_prepared,
-    bus_dt  = bus_dt_prepared
-  )
-  
-  out <- add_missing_numeric_cols(
-    dt = out,
-    cols = c(
-      "weight_wage",
-      "weight_inv",
-      "weight_bus",
-      "wage_base_prog_wage",
-      "inv_base_prog_inv",
-      "bus_base_prog_bus",
-      "pit_wage_flat_wage",
-      "pit_inv_flat_inv",
-      "pit_bus_flat_bus",
-      "pit_wage_prog_standalone_wage",
-      "pit_inv_prog_standalone_inv",
-      "pit_bus_prog_standalone_bus",
-      "pit_cet18_bus",
-      paste0(cet18_component_cols, "_bus")
-    )
-  )
-  
-  out[, weight := pmax(
-    weight_wage,
-    weight_inv,
-    weight_bus,
-    na.rm = TRUE
-  )]
-  
-  out[is.infinite(weight) | is.na(weight), weight := 0]
-  
-  # VIII. Bases --------------------------------------------------------------
-  
-  out[, wage_base_prog := pmax(wage_base_prog_wage, 0)]
-  out[, inv_base_prog  := pmax(inv_base_prog_inv, 0)]
-  out[, bus_base_prog  := pmax(bus_base_prog_bus, 0)]
-  
-  out[, total_prog_base :=
-        wage_base_prog +
-        inv_base_prog +
-        bus_base_prog]
-  
-  # IX. CET-18 reclassification ---------------------------------------------
-  
-  out[, cet18_wage_pit := rowSums(.SD, na.rm = TRUE),
-      .SDcols = paste0(cet18_wage_component_cols, "_bus")]
-  
-  out[, cet18_inv_pit := rowSums(.SD, na.rm = TRUE),
-      .SDcols = paste0(cet18_inv_component_cols, "_bus")]
-  
-  out[, cet18_total_components :=
-        cet18_wage_pit +
-        cet18_inv_pit]
-  
-  out[, cet18_total_pit := fifelse(
-    pit_cet18_bus > 0,
-    pit_cet18_bus,
-    cet18_total_components
-  )]
-  
-  # X. Flat PIT by income block ---------------------------------------------
-  # Note:
-  # pit_bus_flat_bus already includes pit_cet18.
-  # Therefore, subtract CET-18 total from business before reallocating
-  # CET-18 components to wage and investment categories.
-  
-  out[, pit_wage_flat :=
-        pit_wage_flat_wage +
-        cet18_wage_pit]
-  
-  out[, pit_inv_flat :=
-        pit_inv_flat_inv +
-        cet18_inv_pit]
-  
-  out[, pit_bus_flat :=
-        pmax(pit_bus_flat_bus - cet18_total_pit, 0)]
-  
-  out[, pit_flat_total :=
-        pit_wage_flat +
-        pit_inv_flat +
-        pit_bus_flat]
-  
-  # XI. Wage-only progression -----------------------------------------------
-  # Progressive tax is calculated only on the wage_base_prog from Script 1.
-  # CET-18 wage components are kept as flat wage PIT because their base is not
-  # part of wage_base_prog in the current structure.
-  
-  out[, pit_wage_prog_standalone := pit_wage_prog_standalone_wage]
-  
-  out[, pit_wage_only_reform :=
-        pit_wage_prog_standalone +
-        cet18_wage_pit +
-        pit_inv_flat +
-        pit_bus_flat]
-  
-  # XII. Full progression ----------------------------------------------------
-  
-  out[, pit_total_prog := calc_progressive_tax(
-    taxable = total_prog_base,
-    rate1 = rate1,
-    rate2 = rate2,
-    rate3 = rate3,
-    rate4 = rate4,
-    tbrk1 = tbrk1,
-    tbrk2 = tbrk2,
-    tbrk3 = tbrk3
-  )]
-  
-  # XIII. Final PIT selection ------------------------------------------------
-  
-  if (toggle_progression_all == 1) {
-    
-    out[, pitax := pit_total_prog]
-    out[, reform_type := "Full progression: wages + investment + business"]
-    
-  } else if (toggle_progression_wages == 1) {
-    
-    out[, pitax := pit_wage_only_reform]
-    out[, reform_type := "Wage-only progression"]
-    
+  if (exists("SimulationYear", envir = .GlobalEnv)) {
+    SimulationYear <- as.integer(to_numeric_fast(get("SimulationYear", envir = .GlobalEnv))[1])
+  } else if (exists("simulation_year", envir = .GlobalEnv)) {
+    SimulationYear <- as.integer(to_numeric_fast(get("simulation_year", envir = .GlobalEnv))[1])
   } else {
-    
-    out[, pitax := pit_flat_total]
-    out[, reform_type := "Current law / flat-final system"]
+    stop("SimulationYear is missing.")
   }
+  simulation_year <- SimulationYear
+  assign("simulation_year", simulation_year, envir = .GlobalEnv)
   
-  out[, scenarios := scenario_name]
-  out[, year := year_i]
+  forecast_horizon <- SimulationYear
   
-  out[]
-}
-
-# XIV. Combine all scenarios with year-specific parameters -------------------
-
-combine_pit_list <- function(PIT_list1,
-                             PIT_list2,
-                             PIT_list3,
-                             params_dt,
-                             forecast_horizon,
-                             scenarios) {
+  required_cols <- c(
+    "cod_fiscal", "total_gross_income", "wage_gross_income", "inv_gross_income", "bus_gross_income",
+    "wages_pit_bu", "investment_pit_bu", "business_pit_bu",
+    "wages_pit_sim", "investment_pit_sim", "business_pit_sim",
+    "pitax_bu", "pitax_sim", "decile_group", "centile_group"
+  )
+  missing_cols <- setdiff(required_cols, names(DT))
+  if (length(missing_cols) > 0L) stop("PIT_taxpayer_wide_dt is missing required column(s): ", paste(missing_cols, collapse = ", "))
   
-  out_list <- vector("list", length(scenarios))
-  names(out_list) <- scenarios
-  
-  for (i in seq_along(scenarios)) {
-    
-    s <- scenarios[i]
-    year_i <- forecast_horizon[i]
-    
-    params_year <- get_params_for_year(
-      params_dt = params_dt,
-      year = year_i
-    )
-    
-    out_list[[s]] <- combine_pit_one_scenario(
-      wage_dt = PIT_list1[[s]],
-      inv_dt  = PIT_list2[[s]],
-      bus_dt  = PIT_list3[[s]],
-      params_dt = params_year,
-      scenario_name = s,
-      year_i = year_i
-    )
+  # Step2 USE DECILE AND CENTILE FROM INITIALLOAD-MODULE (NO RECALCULATION) ----
+  if (anyNA(DT$decile_group) || anyNA(DT$centile_group)) {
+    stop("decile_group / centile_group contain NA. The InitialLoad-Module.R ranking was not fully carried over.")
   }
+  decile_counts <- DT[, .N, by = decile_group][order(decile_group)]
+  message("Using InitialLoad-Module.R decile/centile (no recalculation). Decile counts: ",
+          paste(decile_counts$N, collapse = " "))
   
-  out_list
-}
-
-# XV. Create combined BU and SIM lists ---------------------------------------
-
-PIT_BU_combined_list <- combine_pit_list(
-  PIT_list1 = PIT_BU_list1_all,
-  PIT_list2 = PIT_BU_list2_all,
-  PIT_list3 = PIT_BU_list3_all,
-  params_dt = pit_simulation_parameters_raw,
-  forecast_horizon = forecast_horizon,
-  scenarios = scenarios
-)
-
-PIT_SIM_combined_list <- combine_pit_list(
-  PIT_list1 = PIT_SIM_list1_all,
-  PIT_list2 = PIT_SIM_list2_all,
-  PIT_list3 = PIT_SIM_list3_all,
-  params_dt = pit_simulation_parameters_updated,
-  forecast_horizon = forecast_horizon,
-  scenarios = scenarios
-)
-
-# XVI. Weighted aggregation --------------------------------------------------
-
-summarize_combined_pit <- function(PIT_list, suffix) {
+  # Step3 CAP PITAX_SIM FOR DISTRIBUTION OUTPUTS ----
+  DT[, pitax_sim_raw := pitax_sim]
+  DT[pitax_sim > total_gross_income & total_gross_income > 0, pitax_sim := total_gross_income]
+  DT[pitax_sim < 0, pitax_sim := 0]
+  message("pitax_sim capped at total_gross_income (ETR <= 100%) for distribution outputs only.")
   
-  summary_list <- vector("list", length(PIT_list))
-  names(summary_list) <- names(PIT_list)
+  DT[, pitax_sim_for_etr := pmax(wages_pit_sim + investment_pit_sim + business_pit_sim, 0)]
+  DT[pitax_sim_for_etr > total_gross_income & total_gross_income > 0,
+     pitax_sim_for_etr := total_gross_income]
   
-  for (scenario_name in names(PIT_list)) {
-    
-    dt <- as.data.table(PIT_list[[scenario_name]])
-    
-    required_cols <- c(
-      "pitax",
-      "weight",
-      "pit_flat_total",
-      "pit_wage_only_reform",
-      "pit_total_prog",
-      "pit_wage_flat",
-      "pit_inv_flat",
-      "pit_bus_flat",
-      "cet18_wage_pit",
-      "cet18_inv_pit",
-      "cet18_total_pit",
-      "wage_base_prog",
-      "inv_base_prog",
-      "bus_base_prog",
-      "total_prog_base"
-    )
-    
-    missing_cols <- setdiff(required_cols, names(dt))
-    
-    if (length(missing_cols) > 0) {
-      stop(
-        paste0(
-          "Missing columns in scenario ", scenario_name, ": ",
-          paste(missing_cols, collapse = ", ")
-        )
-      )
+  
+  # Step4 BASE TABLE FROM PIT_CACHE (NO SCALING) ----
+  # Main Results shows unscaled microsimulation totals, identical to Income Type,
+  # Sector and distribution outputs. IALS21 actual withheld is not used.
+  pit_tbl <- NULL
+  if (exists("PIT_CACHE", envir = .GlobalEnv) &&
+      !is.null(get("PIT_CACHE", envir = .GlobalEnv)$pit_by_year_table)) {
+    pit_tbl <- data.table::as.data.table(get("PIT_CACHE", envir = .GlobalEnv)$pit_by_year_table)
+    pit_tbl[, year := as.integer(Year)]
+  }
+  base_year <- if (!is.null(pit_tbl)) min(pit_tbl$year) else SimulationYear
+  message("No IALS21 scaling: all years show unscaled microsimulation totals.")
+  
+  # Step5 SIMULATION-YEAR SUMMARY ROW ----
+  summary_all <- DT[, .(
+    pitax_bu           = sum(pitax_bu,           na.rm = TRUE),
+    pitax_sim          = sum(pitax_sim_raw,      na.rm = TRUE),
+    wages_pit_bu       = sum(wages_pit_bu,       na.rm = TRUE),
+    investment_pit_bu  = sum(investment_pit_bu,  na.rm = TRUE),
+    business_pit_bu    = sum(business_pit_bu,    na.rm = TRUE),
+    wages_pit_sim      = sum(wages_pit_sim,      na.rm = TRUE),
+    investment_pit_sim = sum(investment_pit_sim, na.rm = TRUE),
+    business_pit_sim   = sum(business_pit_sim,   na.rm = TRUE),
+    total_gross_income_bu  = sum(total_gross_income, na.rm = TRUE),
+    total_gross_income_sim = sum(total_gross_income, na.rm = TRUE),
+    wage_gross_income_bu   = sum(wage_gross_income,  na.rm = TRUE),
+    inv_gross_income_bu    = sum(inv_gross_income,   na.rm = TRUE),
+    bus_gross_income_bu    = sum(bus_gross_income,   na.rm = TRUE),
+    wage_gross_income_sim  = sum(wage_gross_income,  na.rm = TRUE),
+    inv_gross_income_sim   = sum(inv_gross_income,   na.rm = TRUE),
+    bus_gross_income_sim   = sum(bus_gross_income,   na.rm = TRUE)
+  )]
+  
+  selected_merged_row <- cbind(
+    data.table::data.table(year = SimulationYear, scenarios = "direct"),
+    summary_all[, lapply(.SD, function(z) to_numeric_fast(z) / 1e6)]
+  )
+  
+  raw_bu_mln  <- selected_merged_row$pitax_bu
+  raw_sim_mln <- selected_merged_row$pitax_sim
+  bu_mln      <- round(raw_bu_mln,  2)
+  sim_mln     <- round(raw_sim_mln, 2)
+  
+  selected_merged_row[, `:=`(
+    pitax_bu           = bu_mln,
+    pitax_sim          = sim_mln,
+    calc_pitax_bu      = bu_mln,
+    calc_pitax_sim     = sim_mln,
+    wages_inc_bu       = wage_gross_income_bu,
+    wages_inc_sim      = wage_gross_income_sim,
+    investment_inc_bu  = inv_gross_income_bu,
+    investment_inc_sim = inv_gross_income_sim,
+    business_inc_bu    = bus_gross_income_bu,
+    business_inc_sim   = bus_gross_income_sim
+  )]
+  
+  message("SimYear ", SimulationYear, " (unscaled, MDL mln) BU: ", bu_mln,
+          " | SIM: ", sim_mln, " | delta: ", round(sim_mln - bu_mln, 2))
+  
+  # Step6 OTHER YEARS FROM MULTI-YEAR MICROSIMULATION ----
+  multi_tot <- if (exists("pit_multi_year_totals", envir = .GlobalEnv))
+    data.table::as.data.table(get("pit_multi_year_totals", envir = .GlobalEnv)) else NULL
+  
+  if (!is.null(multi_tot)) {
+    sel_chk <- multi_tot[year == SimulationYear, pitax_sim_raw_mln]
+    if (length(sel_chk) == 0L || abs(sel_chk[1] - raw_sim_mln) > 0.01) {
+      warning("pit_multi_year_totals does not match the selected-year microsimulation (stale). Not used.")
+      multi_tot <- NULL
+    } else if (!is.null(pit_tbl) && !all(pit_tbl$year %in% multi_tot$year)) {
+      warning("pit_multi_year_totals does not cover all cache years. Not used.")
+      multi_tot <- NULL
     }
-    
-    year_i <- unique(dt$year)
-    
-    if (length(year_i) != 1L) {
-      year_i <- NA
-    }
-    
-    summary_list[[scenario_name]] <- dt[
-      ,
-      .(
-        scenarios = scenario_name,
-        year = as.character(year_i),
-        
-        pitax = sum(pitax * weight, na.rm = TRUE),
-        
-        pit_flat_total = sum(pit_flat_total * weight, na.rm = TRUE),
-        pit_wage_only_reform = sum(pit_wage_only_reform * weight, na.rm = TRUE),
-        pit_total_prog = sum(pit_total_prog * weight, na.rm = TRUE),
-        
-        pit_wage_flat = sum(pit_wage_flat * weight, na.rm = TRUE),
-        pit_inv_flat = sum(pit_inv_flat * weight, na.rm = TRUE),
-        pit_bus_flat = sum(pit_bus_flat * weight, na.rm = TRUE),
-        
-        cet18_wage_pit = sum(cet18_wage_pit * weight, na.rm = TRUE),
-        cet18_inv_pit = sum(cet18_inv_pit * weight, na.rm = TRUE),
-        cet18_total_pit = sum(cet18_total_pit * weight, na.rm = TRUE),
-        
-        wage_base_prog = sum(wage_base_prog * weight, na.rm = TRUE),
-        inv_base_prog = sum(inv_base_prog * weight, na.rm = TRUE),
-        bus_base_prog = sum(bus_base_prog * weight, na.rm = TRUE),
-        total_prog_base = sum(total_prog_base * weight, na.rm = TRUE)
-      )
-    ]
   }
   
-  result <- rbindlist(summary_list, use.names = TRUE, fill = TRUE)
+  base_years_dt <- if (!is.null(pit_tbl)) data.table::copy(pit_tbl)
+  else if (!is.null(multi_tot)) data.table::data.table(year = multi_tot$year) else NULL
   
-  old_names <- setdiff(names(result), c("scenarios", "year"))
-  new_names <- paste0(old_names, suffix)
+  if (!is.null(base_years_dt)) {
+    other_years <- base_years_dt[year != SimulationYear]
+    if (!is.null(multi_tot)) {
+      other_years[multi_tot, `:=`(
+        pitax_bu  = round(i.pitax_bu_raw_mln,  2),
+        pitax_sim = round(i.pitax_sim_raw_mln, 2),
+        total_gross_income_bu  = i.gross_income_mln,
+        total_gross_income_sim = i.gross_income_mln
+      ), on = "year"]
+      message("Other years: full microsimulation from pit_multi_year_totals (unscaled).")
+      
+      if (!is.null(pit_tbl)) {
+        bu_chk <- merge(multi_tot[, .(year, micro_bu = pitax_bu_raw_mln)],
+                        pit_tbl[, .(year, cache_bu = Total_PIT_BU_LCU_Mil)], by = "year")
+        bu_chk[, diff := round(micro_bu - cache_bu, 2)]
+        message("BU check, microsimulation vs cache (MDL mln): ",
+                paste0(bu_chk$year, "=", bu_chk$diff, collapse = " "))
+        if (any(abs(bu_chk$diff) > 1)) warning("Microsimulation BU differs from cache BU by more than 1 MDL mln.")
+      }
+    } else {
+      warning("pit_multi_year_totals not available: other years show BU only (SIM = BU).")
+      other_years[, pitax_bu  := round(Total_PIT_BU_LCU_Mil, 2)]
+      other_years[, pitax_sim := pitax_bu]
+    }
+    other_years[, `:=`(calc_pitax_bu = pitax_bu, calc_pitax_sim = pitax_sim, scenarios = "direct")]
+    
+    merged_PIT_BU_SIM <- data.table::rbindlist(list(other_years, selected_merged_row), use.names = TRUE, fill = TRUE)
+    data.table::setorder(merged_PIT_BU_SIM, year)
+  } else {
+    merged_PIT_BU_SIM <- data.table::copy(selected_merged_row)
+  }
   
-  setnames(result, old_names, new_names)
+  assign("merged_PIT_BU_SIM_fast", merged_PIT_BU_SIM[, .(year, pitax_bu, pitax_sim)], envir = .GlobalEnv)
+  merged_PIT_BU_SIM_final <- data.table::copy(merged_PIT_BU_SIM)
+  forecast_horizon <- sort(unique(as.integer(merged_PIT_BU_SIM$year)))
   
-  as.data.table(result)
-}
-
-summary_BU_combined <- summarize_combined_pit(
-  PIT_list = PIT_BU_combined_list,
-  suffix = "_bu"
-)
-
-summary_SIM_combined <- summarize_combined_pit(
-  PIT_list = PIT_SIM_combined_list,
-  suffix = "_sim"
-)
-
-# XVII. Merge BU and SIM combined summaries ---------------------------------
-
-merged_PIT_BU_SIM_combined <- merge(
-  summary_BU_combined,
-  summary_SIM_combined,
-  by = c("year", "scenarios"),
-  all = TRUE
-)
-
-setcolorder(
-  merged_PIT_BU_SIM_combined,
-  c("year", "scenarios", setdiff(names(merged_PIT_BU_SIM_combined), c("year", "scenarios")))
-)
-
-numeric_columns <- names(merged_PIT_BU_SIM_combined)[
-  sapply(merged_PIT_BU_SIM_combined, is.numeric)
-]
-
-numeric_columns <- setdiff(numeric_columns, "year")
-
-merged_PIT_BU_SIM_combined[
-  ,
-  (numeric_columns) := lapply(.SD, function(x) x / 1e06),
-  .SDcols = numeric_columns
-]
-
-merged_PIT_BU_SIM_final <- copy(merged_PIT_BU_SIM_combined)
-
-merged_PIT_BU_SIM <- copy(merged_PIT_BU_SIM_final)
-
-# XVIII. GUI summary table for final combined result ------------------------
-
-pit_summary_df <- merged_PIT_BU_SIM_final[
-  ,
-  .(
+  
+  # Step7 SUMMARY TABLE ----
+  pit_summary_df <- merged_PIT_BU_SIM[, .(
     year,
-    `Current law (LCU Mil)` = round(pitax_bu, 1),
-    `Simulation (LCU Mil)` = round(pitax_sim, 1),
-    `Fiscal impact (LCU Mil)` = round(pitax_sim - pitax_bu, 1)
-  )
-]
-
-MACRO_FISCAL_INDICATORS <- as.data.table(MACRO_FISCAL_INDICATORS)
-MACRO_FISCAL_INDICATORS[, Year := as.character(Year)]
-
-pit_summary_df <- merge(
-  pit_summary_df,
-  MACRO_FISCAL_INDICATORS[, .(Year, Nominal_GDP)],
-  by.x = "year",
-  by.y = "Year",
-  all.x = TRUE
-)
-
-pit_summary_df[
-  ,
-  `Current law (Pct of GDP)` :=
-    round(`Current law (LCU Mil)` / Nominal_GDP * 100, 2)
-]
-
-pit_summary_df[
-  ,
-  `Simulation (Pct of GDP)` :=
-    round(`Simulation (LCU Mil)` / Nominal_GDP * 100, 2)
-]
-
-pit_summary_df[
-  ,
-  `Fiscal impact (Pct of GDP)` :=
-    round(`Fiscal impact (LCU Mil)` / Nominal_GDP * 100, 2)
-]
-
-pit_summary_df[, Nominal_GDP := NULL]
-
-setcolorder(
-  pit_summary_df,
-  c(
-    "year",
-    "Current law (LCU Mil)",
-    "Simulation (LCU Mil)",
-    "Fiscal impact (LCU Mil)",
-    "Current law (Pct of GDP)",
-    "Simulation (Pct of GDP)",
-    "Fiscal impact (Pct of GDP)"
-  )
-)
-
-pit_summary_df_final <- copy(pit_summary_df)
-
-# XIX. Extract selected simulation year combined microdata ------------------
-
-PIT_BU_selected_combined <- get_scenario_df(
-  year = SimulationYear,
-  horizons = forecast_horizon,
-  scenarios = scenarios,
-  table_list = PIT_BU_combined_list
-) %>%
-  as.data.table()
-
-PIT_SIM_selected_combined <- get_scenario_df(
-  year = SimulationYear,
-  horizons = forecast_horizon,
-  scenarios = scenarios,
-  table_list = PIT_SIM_combined_list
-) %>%
-  as.data.table()
-
-# XX. Prepare microdata for percentiles / deciles ---------------------------
-
-make_combined_microdata <- function(dt) {
+    `Business as usual (LCU Mil)` = safe_round(pitax_bu,             1),
+    `Simulation (LCU Mil)`        = safe_round(pitax_sim,            1),
+    `Fiscal impact (LCU Mil)`     = safe_round(pitax_sim - pitax_bu, 1),
+    `Fiscal impact (%)`           = safe_round(safe_divide(pitax_sim - pitax_bu, pitax_bu) * 100, 2)
+  )]
+  pit_summary_df_final <- data.table::copy(pit_summary_df)
   
-  dt <- as.data.table(dt)
+  # Step8 SUMMARY LOG ----
+  message("------------------------------------------------------------")
+  for (yr in pit_summary_df$year) {
+    message("  [", yr, "] BU: ", pit_summary_df[year == yr, `Business as usual (LCU Mil)`],
+            " SIM: ", pit_summary_df[year == yr, `Simulation (LCU Mil)`],
+            " FI: ",  pit_summary_df[year == yr, `Fiscal impact (LCU Mil)`])
+  }
+  message("------------------------------------------------------------")
   
-  needed_cols <- c(
-    "cod_fiscal",
-    "total_prog_base",
-    "wage_base_prog",
-    "inv_base_prog",
-    "bus_base_prog",
-    "pit_wage_flat",
-    "pit_inv_flat",
-    "pit_bus_flat",
-    "cet18_wage_pit",
-    "cet18_inv_pit",
-    "cet18_total_pit",
-    "pitax",
-    "weight",
-    "pit_flat_total",
-    "pit_wage_only_reform",
-    "pit_total_prog"
-  )
-  
-  dt <- add_missing_numeric_cols(
-    dt = dt,
-    cols = setdiff(needed_cols, "cod_fiscal")
-  )
-  
-  if (!"cod_fiscal" %in% names(dt)) {
-    dt[, cod_fiscal := NA_character_]
+  # Step9 DISTRIBUTION TABLES ----
+  make_distribution <- function(group_col) {
+    out <- DT[, .(
+      sum_calc_pitax_bu          = sum(pitax_bu,             na.rm = TRUE),
+      sum_calc_pitax_sim         = sum(pitax_sim_for_etr,    na.rm = TRUE),
+      mean_calc_pitax_bu         = mean(pitax_bu,            na.rm = TRUE),
+      mean_calc_pitax_sim        = mean(pitax_sim_for_etr,   na.rm = TRUE),
+      sum_total_gross_income_bu  = sum(total_gross_income,   na.rm = TRUE),
+      sum_total_gross_income_sim = sum(total_gross_income,   na.rm = TRUE),
+      taxpayers = .N
+    ), by = group_col]
+    out[, `:=`(
+      etr_bu  = safe_divide(sum_calc_pitax_bu,  sum_total_gross_income_bu),
+      etr_sim = safe_divide(sum_calc_pitax_sim, sum_total_gross_income_sim),
+      diff_pit          = sum_calc_pitax_sim - sum_calc_pitax_bu,
+      diff_gross_income = sum_total_gross_income_sim - sum_total_gross_income_bu,
+      diff_etr          = safe_divide(sum_calc_pitax_sim, sum_total_gross_income_sim) -
+        safe_divide(sum_calc_pitax_bu,  sum_total_gross_income_bu),
+      etr_sim_same_bu_denominator = safe_divide(sum_calc_pitax_sim, sum_total_gross_income_bu)
+    )]
+    out[, diff_etr_same_bu_denominator := etr_sim_same_bu_denominator - etr_bu]
+    data.table::setorderv(out, group_col)
+    out[]
   }
   
-  if (!"reform_type" %in% names(dt)) {
-    dt[, reform_type := NA_character_]
+  add_etr_chart_columns <- function(x) {
+    x <- data.table::as.data.table(data.table::copy(x))
+    etr_cap_bu  <- min(suppressWarnings(stats::quantile(x$etr_bu,  0.98, na.rm = TRUE)), 1.0)
+    etr_cap_sim <- min(suppressWarnings(stats::quantile(x$etr_sim, 0.98, na.rm = TRUE)), 1.0)
+    if (!is.finite(etr_cap_bu))  etr_cap_bu  <- 1.0
+    if (!is.finite(etr_cap_sim)) etr_cap_sim <- 1.0
+    x[, `:=`(
+      etr_bu_chart  = pmin(etr_bu,  etr_cap_bu),
+      etr_sim_chart = pmin(etr_sim_same_bu_denominator, etr_cap_sim),
+      etr_sim_same_bu_denominator_chart = pmin(etr_sim_same_bu_denominator, etr_cap_sim)
+    )]
+    attr(x, "etr_chart_ymax") <- max(etr_cap_bu, etr_cap_sim, na.rm = TRUE)
+    x[]
   }
   
-  out <- dt[
-    ,
-    .(
-      cod_fiscal = cod_fiscal,
-      tax_regime = "combined_pit",
-      
-      gross_income = total_prog_base,
-      
-      wages_inc = wage_base_prog,
-      investment_inc = inv_base_prog,
-      business_inc = bus_base_prog,
-      
-      wages_pit = pit_wage_flat,
-      investment_pit = pit_inv_flat,
-      business_pit = pit_bus_flat,
-      
-      cet18_wage_pit = cet18_wage_pit,
-      cet18_inv_pit = cet18_inv_pit,
-      cet18_total_pit = cet18_total_pit,
-      
-      pitax = pitax,
-      weight = weight,
-      
-      pit_flat_total = pit_flat_total,
-      pit_wage_only_reform = pit_wage_only_reform,
-      pit_total_prog = pit_total_prog,
-      reform_type = reform_type
-    )
-  ]
+  pit_decile_distribution_bu_sim_raw <- add_etr_chart_columns(make_distribution("decile_group"))
+  pit_centile_distribution_bu_sim    <- add_etr_chart_columns(make_distribution("centile_group"))
+  etr_chart_ymax <- attr(pit_centile_distribution_bu_sim, "etr_chart_ymax")
+  if (!is.finite(etr_chart_ymax)) etr_chart_ymax <- 1
   
-  out[]
-}
-
-PIT_BU_dt <- make_combined_microdata(PIT_BU_selected_combined)
-PIT_SIM_dt <- make_combined_microdata(PIT_SIM_selected_combined)
-
-PIT_BU_dt <- PIT_BU_dt[gross_income >= 10]
-PIT_SIM_dt <- PIT_SIM_dt[gross_income >= 10]
-
-# XXI. Helper: add decile and centile groups --------------------------------
-
-calc_decile_percentile_fun <- function(DT,
-                                       inc_col = "gross_income",
-                                       w_col  = "weight") {
+  pit_decile_distribution_bu_sim <- pit_decile_distribution_bu_sim_raw[, .(
+    `Decile group`               = decile_group,
+    Taxpayers                    = taxpayers,
+    `BU gross income (LCU Mil)`  = safe_round(sum_total_gross_income_bu  / 1e6, 1),
+    `SIM gross income (LCU Mil)` = safe_round(sum_total_gross_income_sim / 1e6, 1),
+    `BU PIT (LCU Mil)`           = safe_round(sum_calc_pitax_bu          / 1e6, 1),
+    `SIM PIT (LCU Mil)`          = safe_round(sum_calc_pitax_sim         / 1e6, 1),
+    `Fiscal impact (LCU Mil)`    = safe_round(diff_pit                   / 1e6, 1),
+    `BU ETR (%)`                 = safe_round(etr_bu  * 100, 2),
+    `SIM ETR (%)`                = safe_round(etr_sim * 100, 2),
+    `ETR impact (pp)`            = safe_round(diff_etr * 100, 2)
+  )]
   
-  setDT(DT)
-  DT <- copy(DT)
+  # Step10 DECILE TOTAL ROW ----
+  d <- pit_decile_distribution_bu_sim
+  bu_pit_tot  <- sum(d$`BU PIT (LCU Mil)`,           na.rm = TRUE)
+  sim_pit_tot <- sum(d$`SIM PIT (LCU Mil)`,          na.rm = TRUE)
+  bu_inc_tot  <- sum(d$`BU gross income (LCU Mil)`,  na.rm = TRUE)
+  sim_inc_tot <- sum(d$`SIM gross income (LCU Mil)`, na.rm = TRUE)
+  decile_total_row <- data.table::data.table(
+    `Decile group`               = "Total",
+    Taxpayers                    = sum(d$Taxpayers, na.rm = TRUE),
+    `BU gross income (LCU Mil)`  = safe_round(bu_inc_tot, 1),
+    `SIM gross income (LCU Mil)` = safe_round(sim_inc_tot, 1),
+    `BU PIT (LCU Mil)`           = safe_round(bu_pit_tot, 1),
+    `SIM PIT (LCU Mil)`          = safe_round(sim_pit_tot, 1),
+    `Fiscal impact (LCU Mil)`    = safe_round(sum(d$`Fiscal impact (LCU Mil)`, na.rm = TRUE), 1),
+    `BU ETR (%)`                 = safe_round(bu_pit_tot / bu_inc_tot * 100, 2),
+    `SIM ETR (%)`                = safe_round(sim_pit_tot / sim_inc_tot * 100, 2),
+    `ETR impact (pp)`            = safe_round(sim_pit_tot / sim_inc_tot * 100 - bu_pit_tot / bu_inc_tot * 100, 2)
+  )
+  pit_decile_distribution_bu_sim <- data.table::rbindlist(
+    list(pit_decile_distribution_bu_sim, decile_total_row),
+    use.names = TRUE,
+    fill      = TRUE
+  )
   
-  DT <- DT[get(inc_col) > 0 & !is.na(get(inc_col))]
+  # Step11 INCOME-BIN TABLES ----
+  DT[, income_bin := cut(
+    total_gross_income,
+    breaks = c(-Inf, 0, 50000, 100000, 250000, 500000, 1000000, Inf),
+    labels = c("Zero", "0-50k", "50k-100k", "100k-250k", "250k-500k", "500k-1m", "1m+"),
+    right  = FALSE
+  )]
   
-  DT[, row_id__tmp := .I]
+  pit_result_bins_bu_sub <- DT[, .(
+    taxpayers    = .N,
+    gross_income = sum(total_gross_income, na.rm = TRUE),
+    pitax        = sum(pitax_bu,           na.rm = TRUE),
+    etr          = safe_divide(sum(pitax_bu, na.rm = TRUE), sum(total_gross_income, na.rm = TRUE))
+  ), by = income_bin][order(income_bin)]
   
-  setorderv(DT, inc_col)
+  pit_result_bins_sim_sub <- DT[, .(
+    taxpayers    = .N,
+    gross_income = sum(total_gross_income, na.rm = TRUE),
+    pitax        = sum(pitax_sim,          na.rm = TRUE),
+    etr          = safe_divide(sum(pitax_sim, na.rm = TRUE), sum(total_gross_income, na.rm = TRUE))
+  ), by = income_bin][order(income_bin)]
   
-  DT[, w_cumsum__tmp := cumsum(replace(get(w_col), is.na(get(w_col)), 0))]
+  # Step12 DASHBOARD STRUCTURE DATA ----
+  income_decile <- DT[, .(
+    wages_inc      = sum(wage_gross_income, na.rm = TRUE),
+    investment_inc = sum(inv_gross_income,  na.rm = TRUE),
+    business_inc   = sum(bus_gross_income,  na.rm = TRUE)
+  ), by = decile_group]
   
-  total_w <- DT[.N, w_cumsum__tmp]
+  long_df <- data.table::melt(
+    income_decile,
+    id.vars       = "decile_group",
+    measure.vars  = c("wages_inc", "investment_inc", "business_inc"),
+    variable.name = "income_type",
+    value.name    = "value"
+  )
+  data.table::setDT(long_df)
+  long_df[, scenario := "sim"]
+  data.table::setcolorder(long_df, c("decile_group", "scenario", "income_type", "value"))
+  data.table::setorder(long_df, decile_group, income_type)
   
-  if (is.na(total_w) || total_w <= 0) {
-    
-    DT[, decile_group := NA_integer_]
-    DT[, centile_group := NA_integer_]
-    DT[, c("row_id__tmp", "w_cumsum__tmp") := NULL]
-    
-    return(DT[])
+  structure_gross_inc <- long_df[, .(value = sum(value, na.rm = TRUE)), by = income_type][order(income_type)]
+  
+  pit_decile <- DT[, .(
+    wages_pit      = sum(wages_pit_sim,      na.rm = TRUE),
+    investment_pit = sum(investment_pit_sim, na.rm = TRUE),
+    business_pit   = sum(business_pit_sim,   na.rm = TRUE)
+  ), by = decile_group]
+  
+  long_df_pit <- data.table::melt(
+    pit_decile,
+    id.vars       = "decile_group",
+    measure.vars  = c("wages_pit", "investment_pit", "business_pit"),
+    variable.name = "income_type",
+    value.name    = "value"
+  )
+  data.table::setDT(long_df_pit)
+  long_df_pit[, scenario := "sim"]
+  data.table::setcolorder(long_df_pit, c("decile_group", "scenario", "income_type", "value"))
+  data.table::setorder(long_df_pit, decile_group, income_type)
+  
+  structure_pit <- long_df_pit[, .(value = sum(value, na.rm = TRUE)), by = income_type][order(income_type)]
+  
+  # Step13 REDISTRIBUTION EFFECTS ----
+  # Thomas (2020), OECD Taxation Working Papers No. 49, pp. 20-21,
+  # Table 8; https://doi.org/10.1787/b76ced82-en
+  # Adaptation: unweighted taxpayers; gross income and PIT, not expenditure/VAT.
+  # Keep the existing Step13 tax convention (BU actual model tax, SIM capped PIT).
+  # One common finite sample for both scenarios; never silently truncate income.
+  re_income_all <- to_numeric_fast(DT$total_gross_income)
+  re_bu_all     <- to_numeric_fast(DT$pitax_bu)
+  re_sim_all    <- to_numeric_fast(DT$pitax_sim)
+  re_keep <- is.finite(re_income_all) & is.finite(re_bu_all) & is.finite(re_sim_all)
+  if (any(!re_keep)) warning("Step13: excluded ", sum(!re_keep),
+                             " taxpayers with non-finite income or PIT in either scenario.")
+  re_income <- re_income_all[re_keep]
+  re_centile <- DT$centile_group[re_keep]
+  # Midranks handle equal gross incomes without arbitrary ordering.
+  re_rank <- rank(re_income, ties.method = "average")
+  re_divide <- function(a, b) {
+    if (!is.finite(a) || !is.finite(b) || b == 0) return(NA_real_)
+    a / b
   }
-  
-  decile_breaks  <- total_w * 0:10 / 10
-  centile_breaks <- total_w * 0:100 / 100
-  
-  DT[
-    ,
-    decile_group := pmin(
-      findInterval(
-        w_cumsum__tmp,
-        decile_breaks,
-        rightmost.closed = TRUE
+  re_concentration <- function(x, r) {
+    n <- length(x)
+    sx <- sum(x)
+    if (n == 0L || !is.finite(sx) || sx <= 0) return(NA_real_)
+    sum((2 * (r - 0.5) / n - 1) * (x / sx))
+  }
+  re_gini <- function(x) {
+    if (!length(x)) return(NA_real_)
+    if (all(x == 0)) return(0)
+    re_concentration(x, rank(x, ties.method = "average"))
+  }
+  re_atkinson <- function(x, epsilon) {
+    # Standard Atkinson requires nonnegative values and a positive mean.
+    if (!length(x) || any(x < 0) || mean(x) <= 0) return(NA_real_)
+    # Zero income is retained: limiting Atkinson index is 1 for epsilon >= 1.
+    if (epsilon >= 1 && any(x == 0)) return(1)
+    z <- x / mean(x)
+    if (epsilon == 1) return(1 - exp(mean(log(z))))
+    1 - mean(z^(1 - epsilon))^(1 / (1 - epsilon))
+  }
+  re_eps <- c(0.2, 0.7, 1.2)
+  re_gini_gross <- re_gini(re_income)
+  re_atkinson_gross <- vapply(re_eps, function(e) re_atkinson(re_income, e), numeric(1))
+  calc_re_indicators <- function(pit, label) {
+    income <- re_income
+    post <- income - pit
+    if (any(income < 0) || any(post < 0)) {
+      warning("Step13 ", label, ": negative gross or net income retained in signed-income ",
+              "Gini/concentration calculations (positive aggregate required); ",
+              "Atkinson changes are NA where undefined.")
+    }
+    if (any(income == 0) || any(post == 0)) {
+      message("Step13 ", label, ": zero gross/net incomes retained; Atkinson epsilon 1.2 ",
+              "is 1 for any nonnegative distribution with zeros and a positive mean.")
+    }
+    t <- if (sum(income) > 0) re_divide(sum(pit), sum(income)) else NA_real_
+    gini_post <- re_gini(post)
+    c_pit <- re_concentration(pit, re_rank)
+    c_net <- re_concentration(post, re_rank)
+    k <- c_pit - re_gini_gross
+    rs <- re_gini_gross - c_net
+    tax_component <- if (is.finite(t) && t < 1) re_divide(t, 1 - t) else NA_real_
+    re <- re_gini_gross - gini_post
+    rerank <- gini_post - c_net
+    atkinson_post <- vapply(re_eps, function(e) re_atkinson(post, e), numeric(1))
+    # Numerical consistency check before rounding (where defined).
+    if (all(is.finite(c(rs, tax_component, k))) &&
+        !isTRUE(all.equal(rs, tax_component * k, tolerance = 1e-8))) {
+      warning("Step13 ", label, ": RS decomposition check failed.")
+    }
+    top_share <- re_divide(sum(pit[re_centile == 100]), sum(pit))
+    data.table::data.table(
+      Indicator = c(
+        "Average tax rate", "Gini gross income", "Gini post-tax income",
+        "PIT concentration coefficient", "Post-tax income concentration coefficient",
+        "Kakwani progressivity index", "Reynolds-Smolensky index", "Tax rate component t/(1-t)",
+        "Redistributive effect", "Atkinson-Plotnick reranking effect",
+        "Change in Atkinson (epsilon = 0.2)", "Change in Atkinson (epsilon = 0.7)",
+        "Change in Atkinson (epsilon = 1.2)", "Top 1 percent PIT share"
       ),
-      10
+      value = c(t, re_gini_gross, gini_post, c_pit, c_net, k, rs, tax_component,
+                re, rerank, re_atkinson_gross - atkinson_post, top_share),
+      scenario = label
     )
-  ]
-  
-  DT[
-    ,
-    centile_group := pmin(
-      findInterval(
-        w_cumsum__tmp,
-        centile_breaks,
-        rightmost.closed = TRUE
-      ),
-      100
-    )
-  ]
-  
-  setorderv(DT, "row_id__tmp")
-  
-  DT[, c("row_id__tmp", "w_cumsum__tmp") := NULL]
-  
-  DT[]
-}
-
-# XXII. Apply percentiles / deciles -----------------------------------------
-
-PIT_BU_selected <- calc_decile_percentile_fun(PIT_BU_dt)
-
-PIT_SIM_selected <- calc_decile_percentile_fun(PIT_SIM_dt)
-
-# XXIII. Preserve old block objects -----------------------------------------
-# Do NOT remove:
-# PIT_BU_list1, PIT_BU_list2, PIT_BU_list3
-# PIT_SIM_list1, PIT_SIM_list2, PIT_SIM_list3
-# pit_summary_df1, pit_summary_df2, pit_summary_df3
-# merged_PIT_BU_SIM1, merged_PIT_BU_SIM2, merged_PIT_BU_SIM3
-
-simulation_year <- SimulationYear
-
-# XXIV. Print final outputs -------------------------------------------------
-
-print(merged_PIT_BU_SIM)
-print(pit_summary_df)
-
-message("Final combined PIT progression script completed with year-specific parameters and CET-18 reclassification.")
-
-
-# Calc-Distribution-Effects.R ----------------------------------------------
-# Distribution tables
-# Corrected version:
-#   - uses fixed BU centile/decile groups for BU and SIM
-#   - compares the same taxpayers across BU and SIM
-#   - uses weighted sums
-#   - still uses gross_income column from PIT_BU_selected / PIT_SIM_selected
-#     NOTE: in your final combine script gross_income currently equals total_prog_base
-
-library(data.table)
-library(dplyr)
-
-# I. Checks -----------------------------------------------------------------
-
-if (!exists("PIT_BU_selected")) {
-  stop("Missing object: PIT_BU_selected. Please run final combined PIT script first.")
-}
-
-if (!exists("PIT_SIM_selected")) {
-  stop("Missing object: PIT_SIM_selected. Please run final combined PIT script first.")
-}
-
-PIT_BU_selected <- as.data.table(PIT_BU_selected)
-PIT_SIM_selected <- as.data.table(PIT_SIM_selected)
-
-required_cols_distribution <- c(
-  "cod_fiscal",
-  "weight",
-  "gross_income",
-  "pitax",
-  "centile_group",
-  "decile_group"
-)
-
-missing_bu_cols <- setdiff(required_cols_distribution, names(PIT_BU_selected))
-missing_sim_cols <- setdiff(
-  c("cod_fiscal", "weight", "gross_income", "pitax"),
-  names(PIT_SIM_selected)
-)
-
-if (length(missing_bu_cols) > 0) {
-  stop(
-    paste0(
-      "Missing column(s) in PIT_BU_selected: ",
-      paste(missing_bu_cols, collapse = ", ")
-    )
-  )
-}
-
-if (length(missing_sim_cols) > 0) {
-  stop(
-    paste0(
-      "Missing column(s) in PIT_SIM_selected: ",
-      paste(missing_sim_cols, collapse = ", ")
-    )
-  )
-}
-
-# II. Prepare fixed BU groups ------------------------------------------------
-
-PIT_BU_selected[, cod_fiscal := as.character(cod_fiscal)]
-PIT_SIM_selected[, cod_fiscal := as.character(cod_fiscal)]
-
-bu_groups <- PIT_BU_selected[
-  ,
-  .(
-    cod_fiscal,
-    decile_group_fixed = decile_group,
-    centile_group_fixed = centile_group
-  )
-]
-
-# Attach BU groups to BU and SIM
-PIT_BU_dist <- merge(
-  PIT_BU_selected,
-  bu_groups,
-  by = "cod_fiscal",
-  all.x = TRUE
-)
-
-PIT_SIM_dist <- merge(
-  PIT_SIM_selected[
-    ,
-    .(
-      cod_fiscal,
-      weight,
-      gross_income,
-      pitax
-    )
-  ],
-  bu_groups,
-  by = "cod_fiscal",
-  all.x = TRUE
-)
-
-# Keep only taxpayers with BU group
-PIT_BU_dist <- PIT_BU_dist[!is.na(decile_group_fixed)]
-PIT_SIM_dist <- PIT_SIM_dist[!is.na(decile_group_fixed)]
-
-# III. Centile groups --------------------------------------------------------
-
-# 1. BU ---------------------------------------------------------------------
-
-pit_centile_distribution_bu <- PIT_BU_dist[
-  ,
-  .(
-    sum_calc_pitax = sum(pitax * weight, na.rm = TRUE),
-    sum_total_gross_income = sum(gross_income * weight, na.rm = TRUE),
-    taxpayers = .N
-  ),
-  by = .(centile_group = centile_group_fixed)
-]
-
-pit_centile_distribution_bu[
-  ,
-  etr := fifelse(
-    sum_total_gross_income > 0,
-    sum_calc_pitax / sum_total_gross_income,
-    NA_real_
-  )
-]
-
-setorder(pit_centile_distribution_bu, centile_group)
-
-# 2. SIM --------------------------------------------------------------------
-
-pit_centile_distribution_sim <- PIT_SIM_dist[
-  ,
-  .(
-    sum_calc_pitax = sum(pitax * weight, na.rm = TRUE),
-    sum_total_gross_income = sum(gross_income * weight, na.rm = TRUE),
-    taxpayers = .N
-  ),
-  by = .(centile_group = centile_group_fixed)
-]
-
-pit_centile_distribution_sim[
-  ,
-  etr := fifelse(
-    sum_total_gross_income > 0,
-    sum_calc_pitax / sum_total_gross_income,
-    NA_real_
-  )
-]
-
-setorder(pit_centile_distribution_sim, centile_group)
-
-# 3. Merge BU and SIM --------------------------------------------------------
-
-pit_centile_distribution_bu_sim <- merge(
-  pit_centile_distribution_bu,
-  pit_centile_distribution_sim,
-  by = "centile_group",
-  suffixes = c("_bu", "_sim"),
-  all = TRUE
-)
-
-setorder(pit_centile_distribution_bu_sim, centile_group)
-
-pit_centile_distribution_bu_sim[
-  ,
-  `:=`(
-    diff_pit = sum_calc_pitax_sim - sum_calc_pitax_bu,
-    diff_gross_income = sum_total_gross_income_sim - sum_total_gross_income_bu,
-    diff_etr = etr_sim - etr_bu,
-    etr_sim_same_bu_denominator =
-      fifelse(
-        sum_total_gross_income_bu > 0,
-        sum_calc_pitax_sim / sum_total_gross_income_bu,
-        NA_real_
-      )
-  )
-]
-
-pit_centile_distribution_bu_sim[
-  ,
-  diff_etr_same_bu_denominator := etr_sim_same_bu_denominator - etr_bu
-]
-
-# IV. Decile groups ----------------------------------------------------------
-
-# 1. BU ---------------------------------------------------------------------
-
-pit_decile_distribution_bu <- PIT_BU_dist[
-  ,
-  .(
-    sum_calc_pitax = sum(pitax * weight, na.rm = TRUE),
-    mean_calc_pitax = weighted.mean(pitax, weight, na.rm = TRUE),
-    sum_total_gross_income = sum(gross_income * weight, na.rm = TRUE),
-    taxpayers = .N
-  ),
-  by = .(decile_group = decile_group_fixed)
-]
-
-pit_decile_distribution_bu[
-  ,
-  etr := fifelse(
-    sum_total_gross_income > 0,
-    sum_calc_pitax / sum_total_gross_income,
-    NA_real_
-  )
-]
-
-setorder(pit_decile_distribution_bu, decile_group)
-
-# 2. SIM --------------------------------------------------------------------
-
-pit_decile_distribution_sim <- PIT_SIM_dist[
-  ,
-  .(
-    sum_calc_pitax = sum(pitax * weight, na.rm = TRUE),
-    mean_calc_pitax = weighted.mean(pitax, weight, na.rm = TRUE),
-    sum_total_gross_income = sum(gross_income * weight, na.rm = TRUE),
-    taxpayers = .N
-  ),
-  by = .(decile_group = decile_group_fixed)
-]
-
-pit_decile_distribution_sim[
-  ,
-  etr := fifelse(
-    sum_total_gross_income > 0,
-    sum_calc_pitax / sum_total_gross_income,
-    NA_real_
-  )
-]
-
-setorder(pit_decile_distribution_sim, decile_group)
-
-# 3. Merge BU and SIM --------------------------------------------------------
-
-pit_decile_distribution_bu_sim_raw <- merge(
-  pit_decile_distribution_bu,
-  pit_decile_distribution_sim,
-  by = "decile_group",
-  suffixes = c("_bu", "_sim"),
-  all = TRUE
-)
-
-setorder(pit_decile_distribution_bu_sim_raw, decile_group)
-
-pit_decile_distribution_bu_sim_raw[
-  ,
-  `:=`(
-    diff_pit = sum_calc_pitax_sim - sum_calc_pitax_bu,
-    diff_gross_income = sum_total_gross_income_sim - sum_total_gross_income_bu,
-    diff_etr = etr_sim - etr_bu,
-    etr_sim_same_bu_denominator =
-      fifelse(
-        sum_total_gross_income_bu > 0,
-        sum_calc_pitax_sim / sum_total_gross_income_bu,
-        NA_real_
-      )
-  )
-]
-
-pit_decile_distribution_bu_sim_raw[
-  ,
-  diff_etr_same_bu_denominator := etr_sim_same_bu_denominator - etr_bu
-]
-
-# V. Presentation table ------------------------------------------------------
-
-pit_decile_distribution_bu_sim <- copy(pit_decile_distribution_bu_sim_raw)
-
-pit_decile_distribution_bu_sim[
-  ,
-  decile_group := as.character(decile_group)
-]
-
-setnames(
-  pit_decile_distribution_bu_sim,
-  old = c(
-    "decile_group",
-    "sum_calc_pitax_bu",
-    "mean_calc_pitax_bu",
-    "sum_total_gross_income_bu",
-    "etr_bu",
-    "sum_calc_pitax_sim",
-    "mean_calc_pitax_sim",
-    "sum_total_gross_income_sim",
-    "etr_sim",
-    "diff_pit",
-    "diff_gross_income",
-    "diff_etr",
-    "etr_sim_same_bu_denominator",
-    "diff_etr_same_bu_denominator"
-  ),
-  new = c(
-    "Decile groups",
-    "Total PIT liability (business as usual)",
-    "Average PIT liability (business as usual)",
-    "Total gross income (business as usual)",
-    "ETR (business as usual)",
-    "Total PIT liability (simulation)",
-    "Average PIT liability (simulation)",
-    "Total gross income (simulation)",
-    "ETR (simulation)",
-    "Difference in PIT liability",
-    "Difference in gross income",
-    "Difference in ETR",
-    "ETR simulation with BU denominator",
-    "Difference in ETR with BU denominator"
-  ),
-  skip_absent = TRUE
-)
-
-pit_decile_distribution_bu_sim <- pit_decile_distribution_bu_sim %>%
-  mutate(across(
-    .cols = where(is.numeric) &
-      !starts_with("Average PIT liability") &
-      !starts_with("ETR") &
-      !starts_with("Difference in ETR"),
-    .fns = ~ round(. / 1e06, 1)
-  )) %>%
-  mutate(across(
-    .cols = where(is.numeric) &
-      starts_with("Average PIT liability"),
-    .fns = ~ round(. / 1000, 1)
-  )) %>%
-  mutate(across(
-    .cols = where(is.numeric) &
-      (
-        starts_with("ETR") |
-          starts_with("Difference in ETR")
-      ),
-    .fns = ~ round(. * 100, 2)
-  ))
-
-# VI. PIT distribution table by income breaks --------------------------------
-# Important: this still uses current gross_income variable.
-# If gross_income = total_prog_base, then bins are based on taxable/prog base.
-
-breaks <- c(
-  -Inf,
-  0,
-  1e-09,
-  500000.0,
-  1000000.0,
-  1500000.0,
-  2000000.0,
-  3000000.0,
-  4000000.0,
-  5000000.0,
-  10000000.0,
-  9e+99
-)
-
-labels <- c(
-  "<0",
-  "=0",
-  "0-0.5 m",
-  "0.5-1m",
-  "1-1.5m",
-  "1.5-2m",
-  "2-3m",
-  "3-4m",
-  "4-5m",
-  "5-10m",
-  ">10m"
-)
-
-# 1. BU ---------------------------------------------------------------------
-
-combined_dt_bins_bu <- PIT_BU_dist %>%
-  dplyr::select(cod_fiscal, weight, gross_income, pitax) %>%
-  mutate(
-    weighted_gross_income = weight * gross_income,
-    weighted_pitax = weight * pitax,
-    bin_group = cut(
-      gross_income,
-      breaks = breaks,
-      labels = labels,
-      right = FALSE
-    )
-  ) %>%
-  as.data.table()
-
-pit_result_bins_bu <- combined_dt_bins_bu[
-  ,
-  .(
-    sum_calc_pitax = sum(weighted_pitax, na.rm = TRUE)
-  ),
-  by = .(bin_group)
-]
-
-all_bu <- combined_dt_bins_bu[
-  ,
-  .(
-    bin_group = "ALL",
-    sum_calc_pitax = sum(weighted_pitax, na.rm = TRUE)
-  )
-]
-
-pit_result_bins_bu <- rbind(
-  pit_result_bins_bu,
-  all_bu,
-  fill = TRUE
-)
-
-pit_result_bins_bu_sub <- pit_result_bins_bu %>%
-  filter(!as.character(bin_group) %in% c("ALL", "0", "=0"))
-
-pit_result_bins_bu_sub <- as.data.table(pit_result_bins_bu_sub)
-
-pit_result_bins_bu_sub[
-  ,
-  bin_group := factor(
-    bin_group,
-    levels = labels
-  )
-]
-
-setorder(pit_result_bins_bu_sub, bin_group)
-
-pit_result_bins_bu_sub[
-  ,
-  sum_calc_pitax := round(sum_calc_pitax / 1e06, 1)
-]
-
-# 2. SIM --------------------------------------------------------------------
-
-combined_dt_bins_sim <- PIT_SIM_dist %>%
-  dplyr::select(cod_fiscal, weight, gross_income, pitax) %>%
-  mutate(
-    weighted_gross_income = weight * gross_income,
-    weighted_pitax = weight * pitax,
-    bin_group = cut(
-      gross_income,
-      breaks = breaks,
-      labels = labels,
-      right = FALSE
-    )
-  ) %>%
-  as.data.table()
-
-pit_result_bins_sim <- combined_dt_bins_sim[
-  ,
-  .(
-    sum_calc_pitax = sum(weighted_pitax, na.rm = TRUE)
-  ),
-  by = .(bin_group)
-]
-
-all_sim <- combined_dt_bins_sim[
-  ,
-  .(
-    bin_group = "ALL",
-    sum_calc_pitax = sum(weighted_pitax, na.rm = TRUE)
-  )
-]
-
-pit_result_bins_sim <- rbind(
-  pit_result_bins_sim,
-  all_sim,
-  fill = TRUE
-)
-
-pit_result_bins_sim_sub <- pit_result_bins_sim %>%
-  filter(!as.character(bin_group) %in% c("ALL", "0", "=0"))
-
-pit_result_bins_sim_sub <- as.data.table(pit_result_bins_sim_sub)
-
-pit_result_bins_sim_sub[
-  ,
-  bin_group := factor(
-    bin_group,
-    levels = labels
-  )
-]
-
-setorder(pit_result_bins_sim_sub, bin_group)
-
-pit_result_bins_sim_sub[
-  ,
-  sum_calc_pitax := round(sum_calc_pitax / 1e06, 1)
-]
-
-message("Distribution tables completed for selected simulation year only using fixed BU groups.")
-
-###
-
-# Data prep Distribution Dashboard ------------------------------------------
-# Uses selected simulation year only:
-#   PIT_BU_selected
-#   PIT_SIM_selected
-
-library(data.table)
-library(dplyr)
-library(tidyr)
-
-# I. Checks -----------------------------------------------------------------
-
-if (!exists("PIT_BU_selected")) {
-  stop("Missing object: PIT_BU_selected. Please run final combined PIT script first.")
-}
-
-if (!exists("PIT_SIM_selected")) {
-  stop("Missing object: PIT_SIM_selected. Please run final combined PIT script first.")
-}
-
-PIT_BU_selected <- as.data.table(PIT_BU_selected)
-PIT_SIM_selected <- as.data.table(PIT_SIM_selected)
-
-required_cols_structure <- c(
-  "decile_group",
-  "wages_inc",
-  "investment_inc",
-  "business_inc",
-  "wages_pit",
-  "investment_pit",
-  "business_pit"
-)
-
-missing_bu_cols <- setdiff(required_cols_structure, names(PIT_BU_selected))
-missing_sim_cols <- setdiff(required_cols_structure, names(PIT_SIM_selected))
-
-if (length(missing_bu_cols) > 0) {
-  stop(
-    paste0(
-      "Missing column(s) in PIT_BU_selected: ",
-      paste(missing_bu_cols, collapse = ", ")
-    )
-  )
-}
-
-if (length(missing_sim_cols) > 0) {
-  stop(
-    paste0(
-      "Missing column(s) in PIT_SIM_selected: ",
-      paste(missing_sim_cols, collapse = ", ")
-    )
-  )
-}
-
-# II. Gross income structure -------------------------------------------------
-# 1. BU ---------------------------------------------------------------------
-
-PIT_BU_selected_dec <- PIT_BU_selected %>%
-  dplyr::select(
-    decile_group,
-    wages_inc,
-    investment_inc,
-    business_inc
-  )
-
-PIT_BU_selected_dec_agg <- PIT_BU_selected_dec %>%
-  group_by(decile_group) %>%
-  summarise(
-    wages_inc = sum(wages_inc, na.rm = TRUE),
-    investment_inc = sum(investment_inc, na.rm = TRUE),
-    business_inc = sum(business_inc, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-colnames(PIT_BU_selected_dec_agg)[-1] <- paste0(
-  "bu_",
-  colnames(PIT_BU_selected_dec_agg)[-1]
-)
-
-# 2. SIM --------------------------------------------------------------------
-
-PIT_SIM_selected_dec <- PIT_SIM_selected %>%
-  dplyr::select(
-    decile_group,
-    wages_inc,
-    investment_inc,
-    business_inc
-  )
-
-PIT_SIM_selected_dec_agg <- PIT_SIM_selected_dec %>%
-  group_by(decile_group) %>%
-  summarise(
-    wages_inc = sum(wages_inc, na.rm = TRUE),
-    investment_inc = sum(investment_inc, na.rm = TRUE),
-    business_inc = sum(business_inc, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-colnames(PIT_SIM_selected_dec_agg)[-1] <- paste0(
-  "sim_",
-  colnames(PIT_SIM_selected_dec_agg)[-1]
-)
-
-# 3. Merge and reshape -------------------------------------------------------
-
-merged_df <- left_join(
-  PIT_BU_selected_dec_agg,
-  PIT_SIM_selected_dec_agg,
-  by = "decile_group"
-)
-
-long_df <- merged_df %>%
-  pivot_longer(
-    cols = -decile_group,
-    names_to = c("scenario", "income_type"),
-    names_sep = "_",
-    values_to = "value"
-  ) %>%
-  filter(scenario == "sim") %>%
-  arrange(decile_group, income_type, scenario)
-
-# 4. Pie chart input ---------------------------------------------------------
-
-structure_gross_inc <- long_df %>%
-  group_by(income_type) %>%
-  summarise(
-    value = sum(value, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-# III. PIT revenue structure -------------------------------------------------
-# 1. BU ---------------------------------------------------------------------
-
-PIT_BU_selected_pit_dec <- PIT_BU_selected %>%
-  dplyr::select(
-    decile_group,
-    wages_pit,
-    investment_pit,
-    business_pit
-  )
-
-PIT_BU_selected_pit_dec_agg <- PIT_BU_selected_pit_dec %>%
-  group_by(decile_group) %>%
-  summarise(
-    wages_pit = sum(wages_pit, na.rm = TRUE),
-    investment_pit = sum(investment_pit, na.rm = TRUE),
-    business_pit = sum(business_pit, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-colnames(PIT_BU_selected_pit_dec_agg)[-1] <- paste0(
-  "bu_",
-  colnames(PIT_BU_selected_pit_dec_agg)[-1]
-)
-
-# 2. SIM --------------------------------------------------------------------
-
-PIT_SIM_selected_pit_dec <- PIT_SIM_selected %>%
-  dplyr::select(
-    decile_group,
-    wages_pit,
-    investment_pit,
-    business_pit
-  )
-
-PIT_SIM_selected_pit_dec_agg <- PIT_SIM_selected_pit_dec %>%
-  group_by(decile_group) %>%
-  summarise(
-    wages_pit = sum(wages_pit, na.rm = TRUE),
-    investment_pit = sum(investment_pit, na.rm = TRUE),
-    business_pit = sum(business_pit, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-colnames(PIT_SIM_selected_pit_dec_agg)[-1] <- paste0(
-  "sim_",
-  colnames(PIT_SIM_selected_pit_dec_agg)[-1]
-)
-
-# 3. Merge and reshape -------------------------------------------------------
-
-merged_df_pit <- left_join(
-  PIT_BU_selected_pit_dec_agg,
-  PIT_SIM_selected_pit_dec_agg,
-  by = "decile_group"
-)
-
-long_df_pit <- merged_df_pit %>%
-  pivot_longer(
-    cols = -decile_group,
-    names_to = c("scenario", "income_type"),
-    names_sep = "_",
-    values_to = "value"
-  ) %>%
-  filter(scenario == "sim") %>%
-  arrange(decile_group, income_type, scenario)
-
-# 4. Pie chart input ---------------------------------------------------------
-
-structure_pit <- long_df_pit %>%
-  group_by(income_type) %>%
-  summarise(
-    value = sum(value, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-message("Distribution dashboard data prepared for selected simulation year.")
-
-
-#####
-
-
-# Calc-Redistribution-Effects.R ---------------------------------------------
-# Re-distribution tables
-# Uses selected simulation year only:
-#   PIT_BU_selected
-#   PIT_SIM_selected
-
-library(data.table)
-library(dplyr)
-library(ineq)
-library(IC2)
-
-# I. Checks -----------------------------------------------------------------
-
-if (!exists("PIT_BU_selected")) {
-  stop("Missing object: PIT_BU_selected. Please run final combined PIT script first.")
-}
-
-if (!exists("PIT_SIM_selected")) {
-  stop("Missing object: PIT_SIM_selected. Please run final combined PIT script first.")
-}
-
-PIT_BU_selected <- as.data.table(PIT_BU_selected)
-PIT_SIM_selected <- as.data.table(PIT_SIM_selected)
-
-required_cols_re <- c(
-  "cod_fiscal",
-  "gross_income",
-  "pitax"
-)
-
-missing_bu_cols <- setdiff(required_cols_re, names(PIT_BU_selected))
-missing_sim_cols <- setdiff(required_cols_re, names(PIT_SIM_selected))
-
-if (length(missing_bu_cols) > 0) {
-  stop(
-    paste0(
-      "Missing column(s) in PIT_BU_selected: ",
-      paste(missing_bu_cols, collapse = ", ")
-    )
-  )
-}
-
-if (length(missing_sim_cols) > 0) {
-  stop(
-    paste0(
-      "Missing column(s) in PIT_SIM_selected: ",
-      paste(missing_sim_cols, collapse = ", ")
-    )
-  )
-}
-
-# II. Helper function --------------------------------------------------------
-
-calc_re_indicators <- function(dt, scenario_label) {
-  
-  dt <- as.data.table(dt)
-  
-  dt <- dt[
-    !is.na(gross_income) &
-      !is.na(pitax) &
-      gross_income > 0 &
-      pitax > 0
-  ]
-  
-  if (nrow(dt) == 0) {
-    stop(paste0("No positive observations available for: ", scenario_label))
   }
   
-  # Top 1 percent share of PIT ----------------------------------------------
-  
-  dt_top <- copy(dt)
-  
-  dt_top <- dt_top %>%
-    mutate(percentile = ntile(gross_income, 100)) %>%
-    filter(percentile == 100)
-  
-  top1_pit <- sum(dt_top$pitax, na.rm = TRUE)
-  total_pit <- sum(dt$pitax, na.rm = TRUE)
-  
-  share_top1 <- ifelse(
-    total_pit > 0,
-    top1_pit / total_pit,
-    NA_real_
+  re_bu  <- calc_re_indicators(re_bu_all[re_keep],  "Business as usual")
+  re_sim <- calc_re_indicators(re_sim_all[re_keep], "Simulation")
+  re_effects_final <- data.table::data.table(
+    Indicator = re_bu$Indicator,
+    `Business as usual` = re_bu$value,
+    Simulation = re_sim$value
   )
+  re_effects_final[, Difference := Simulation - `Business as usual`]
+  re_percent_indicators <- c("Average tax rate", "Top 1 percent PIT share")
+  re_effects_final[Indicator %chin% re_percent_indicators,
+                   `:=`(
+                     `Business as usual` = safe_round(`Business as usual` * 100, 2),
+                     Simulation          = safe_round(Simulation           * 100, 2),
+                     Difference          = safe_round(Difference           * 100, 2)
+                   )]
+  re_effects_final[!Indicator %chin% re_percent_indicators,
+                   `:=`(
+                     `Business as usual` = safe_round(`Business as usual`, 4),
+                     Simulation          = safe_round(Simulation,          4),
+                     Difference          = safe_round(Difference,          4)
+                   )]
   
-  # Gini coefficient for pre-tax income -------------------------------------
-  
-  gini_income_gross <- round(
-    ineq::ineq(dt$gross_income, type = "Gini", na.rm = TRUE),
-    4
+  # Step14 ASSIGN OUTPUTS ----
+  output_names <- c(
+    "merged_PIT_BU_SIM", "merged_PIT_BU_SIM_final",
+    "pit_summary_df", "pit_summary_df_final",
+    "pit_decile_distribution_bu_sim", "pit_decile_distribution_bu_sim_raw",
+    "pit_centile_distribution_bu_sim", "pit_result_bins_bu_sub", "pit_result_bins_sim_sub",
+    "re_effects_final", "structure_gross_inc", "structure_pit", "long_df", "long_df_pit",
+    "forecast_horizon", "simulation_year", "SimulationYear", "etr_chart_ymax"
   )
+  for (nm in output_names) assign(nm, get(nm), envir = .GlobalEnv)
   
-  # Kakwani index ------------------------------------------------------------
-  # Concentration coefficient of PIT with respect to gross income
-  # minus Gini coefficient of gross income.
+  # Step15 GDP PERCENT COLUMNS ----
+  if (!is.null(pit_tbl)) {
+    gdp_dt <- pit_tbl[, .(year, Nominal_GDP = as.numeric(Nominal_GDP_LCU))]
+    pit_summary_df <- get("pit_summary_df", envir = .GlobalEnv)
+    pit_summary_df[gdp_dt, Nominal_GDP := i.Nominal_GDP, on = "year"]
+    pit_summary_df[, `Business as usual (Pct of GDP)` := round(`Business as usual (LCU Mil)` / Nominal_GDP * 100, 2)]
+    pit_summary_df[, `Simulation (Pct of GDP)`        := round(`Simulation (LCU Mil)`        / Nominal_GDP * 100, 2)]
+    pit_summary_df[, `Fiscal impact (Pct of GDP)`     := round(`Fiscal impact (LCU Mil)`     / Nominal_GDP * 100, 2)]
+    pit_summary_df[, Nominal_GDP := NULL]
+    assign("pit_summary_df",       pit_summary_df, envir = .GlobalEnv)
+    assign("pit_summary_df_final", pit_summary_df, envir = .GlobalEnv)
+    message("GDP % columns computed and reassigned to GlobalEnv")
+  }
   
-  sconc_result <- IC2::calcSConc(dt$pitax, dt$gross_income)
-  
-  kakwani_index <- round(
-    sconc_result$ineq$index - gini_income_gross,
-    4
+  # Step16 CLEANUP ----
+  heavy_to_remove <- c(
+    "PIT_taxpayer_wide_dt",
+    "PIT_BU_long_dt", "PIT_SIM_long_dt", "PIT_BU_dt", "PIT_SIM_dt",
+    "PIT_BU_selected", "PIT_SIM_selected", "PIT_BU_taxpayer_dt", "PIT_SIM_taxpayer_dt",
+    "pit_long_grown_dt", "pit_long_base_dt", "taxpayer_common", "dt_work", "DT",
+    "wide_dt", "ials21_ids_vec"
   )
+  rm(list = intersect(heavy_to_remove, ls(envir = .GlobalEnv)), envir = .GlobalEnv)
   
-  kakwani_index <- unname(kakwani_index)
+  PIT_memory_summary_after_cleanup <- data.table::data.table(object = ls(envir = .GlobalEnv))
+  PIT_memory_summary_after_cleanup[, size_bytes := vapply(
+    object,
+    function(x) as.numeric(object.size(get(x, envir = .GlobalEnv))),
+    numeric(1)
+  )]
+  PIT_memory_summary_after_cleanup[, `:=`(
+    size_MB = round(size_bytes / 1024^2, 2),
+    size_GB = round(size_bytes / 1024^3, 3)
+  )]
+  data.table::setorder(PIT_memory_summary_after_cleanup, -size_bytes)
+  assign("PIT_memory_summary_after_cleanup", PIT_memory_summary_after_cleanup, envir = .GlobalEnv)
   
-  # Effective tax rate -------------------------------------------------------
+  aggregation_finished_at     <- Sys.time()
+  aggregation_elapsed_seconds <- as.numeric(difftime(aggregation_finished_at, AGGREGATION_START_TIME, units = "secs"))
+  assign("aggregation_finished_at",     aggregation_finished_at,     envir = .GlobalEnv)
+  assign("aggregation_elapsed_seconds", aggregation_elapsed_seconds, envir = .GlobalEnv)
   
-  etr <- ifelse(
-    sum(dt$gross_income, na.rm = TRUE) > 0,
-    sum(dt$pitax, na.rm = TRUE) / sum(dt$gross_income, na.rm = TRUE),
-    NA_real_
-  )
+  message("============================================================")
+  message("Calc-AggregationOfData v12 finished. Run ID: ", SimulationRunID)
+  message("Elapsed seconds: ", safe_round(aggregation_elapsed_seconds, 2))
+  message("============================================================")
   
-  # Output table -------------------------------------------------------------
-  
-  indicator_table <- data.table(
-    Indicator = c(
-      "Gini coefficient for pre-tax income",
-      "Effective tax rate",
-      "Kakwani Index",
-      "Top 1% taxpayers' share of total PIT"
-    ),
-    Name = c(
-      paste0("gini_income_gross_", scenario_label),
-      paste0("etr_", scenario_label),
-      paste0("kakwani_index_", scenario_label),
-      paste0("share_top1_", scenario_label)
-    ),
-    Simulation = c(
-      round(gini_income_gross, 4),
-      round(etr, 4),
-      round(kakwani_index, 4),
-      round(share_top1, 4)
-    )
-  )
-  
-  list(
-    data = dt,
-    indicator_table = indicator_table,
-    gini_income_gross = gini_income_gross,
-    etr = etr,
-    kakwani_index = kakwani_index,
-    share_top1 = share_top1
-  )
-}
+  invisible(NULL)
+})
 
-# III. BU indicators ---------------------------------------------------------
-
-bu_results <- calc_re_indicators(
-  dt = PIT_BU_selected,
-  scenario_label = "bu"
-)
-
-PIT_BU_simulation_year_df <- bu_results$data
-indicator_table_bu <- bu_results$indicator_table
-
-gini_income_gross_bu <- bu_results$gini_income_gross
-etr_bu <- bu_results$etr
-kakwani_index_BU <- bu_results$kakwani_index
-share_top1_bu <- bu_results$share_top1
-
-# IV. SIM indicators ---------------------------------------------------------
-
-sim_results <- calc_re_indicators(
-  dt = PIT_SIM_selected,
-  scenario_label = "sim"
-)
-
-PIT_SIM_simulation_year_df <- sim_results$data
-indicator_table_SIM <- sim_results$indicator_table
-
-gini_income_gross_sim <- sim_results$gini_income_gross
-etr_SIM <- sim_results$etr
-kakwani_index_SIM <- sim_results$kakwani_index
-share_top1_sim <- sim_results$share_top1
-
-# V. Merge final redistribution table ---------------------------------------
-
-re_effects_final <- merge(
-  indicator_table_bu,
-  indicator_table_SIM[, .(Indicator, Simulation)],
-  by = "Indicator",
-  suffixes = c("_bu", "_sim")
-) %>%
-  dplyr::select(-Name) %>%
-  dplyr::rename(
-    "Business as usual" = "Simulation_bu",
-    "Simulation" = "Simulation_sim"
-  ) %>%
-  dplyr::mutate(
-    `Business as usual` = round(`Business as usual`, 4),
-    Simulation = round(Simulation, 4),
-    `Percentage Difference (%)` = dplyr::if_else(
-      !is.na(`Business as usual`) & `Business as usual` != 0,
-      round((Simulation - `Business as usual`) / `Business as usual` * 100, 1),
-      NA_real_
-    )
-  ) %>%
-  as.data.table()
-
-# VI. Optional memory cleanup ------------------------------------------------
-# Do not remove objects that may not exist. This avoids errors in Shiny/future.
-
-objects_to_remove <- c(
-  "PIT_BU_list",
-  "PIT_SIM_list",
-  "extracted_dist_tables_bu",
-  "extracted_dist_tables_sim",
-  "extracted_tables_bu",
-  "extracted_tables_sim",
-  
-  "PIT_BU_combined_list",
-  "PIT_SIM_combined_list",
-  "PIT_BU_selected_combined",
-  "PIT_SIM_selected_combined",
-  "PIT_BU_list2_all",
-  "PIT_SIM_list2_all",
-  "PIT_BU_list1_all",
-  "PIT_SIM_list1_all",
-  "subset2_dt",
-  "subset1_dt",
-  "dt_scn_BU",
-  "dt_scn_SIM",
-  "PIT_BU_list3_all",
-  "PIT_SIM_list3_all",
-  "subset3_dt",
-  "subset_cet18",
-  "PIT_BU_dist",
-  "PIT_BU_selected",
-  "PIT_SIM_selected",
-  "bu_results",
-  "sim_results",
-  "PIT_BU_simulation_year_df",
-  "PIT_SIM_simulation_year_df",
-  "PIT_BU_dt",
-  "PIT_SIM_dt",
-  "cet18_ids",
-  "dt",
-  "combined_dt_bins_bu",
-  "combined_dt_bins_sim",
-  "PIT_SIM_dist",
-  "PIT_BU_list2",
-  "PIT_SIM_list2"
-  
-  
-  
-)
-
-rm(list = intersect(objects_to_remove, ls()))
-
-gc(TRUE)
-
-message("Redistribution effects completed for selected simulation year.")
-gc(TRUE)
-
-message("Redistribution effects completed for selected simulation year.")
+gc(FALSE)
