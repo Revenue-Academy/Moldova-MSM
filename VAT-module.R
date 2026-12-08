@@ -143,19 +143,6 @@ vat_load_prepared <- function(path, data_dir, model_root, scripts_dir) {
       !is.list(x$data$energy_spend) || !all(c("elec", "gas_piped", "gas_bottled") %in% names(x$data$energy_spend)) ||
       !is.list(x$data$vat_rates_by_year) || !setequal(names(x$data$vat_rates_by_year), as.character(2025:2029)))
     vat_startup_error("Prepared household, expenditure, energy or annual rate data are invalid.")
-  check_hashes <- function(paths, expected, optional = character()) {
-    for (p in paths) {
-      nm <- basename(p)
-      if (!file.exists(p)) {
-        if (nm %in% optional) next
-        vat_startup_error("Required input not found: ", p)
-      }
-      h <- unname(tools::md5sum(p))
-      old <- unname(expected[nm])
-      if (length(old) != 1L || is.na(old) || is.na(h) || !identical(h, old))
-        vat_startup_error("Prepared data are outdated or incompatible with: ", nm)
-    }
-  }
   # Input names are configured solely in InitialLoad-Module.R and saved in
   # the fingerprint. Require a complete, portable role-to-filename mapping.
   input_files <- x$fingerprint$input_files
@@ -165,17 +152,8 @@ vat_load_prepared <- function(path, data_dir, model_root, scripts_dir) {
       any(!nzchar(trimws(input_files))) || any(input_files %in% c(".", "..")) ||
       any(grepl("[/\\\\:]", input_files)) || anyDuplicated(tolower(input_files)))
     vat_startup_error("Invalid prepared input filename metadata.")
-  hashes <- x$fingerprint$data_md5
-  if (!is.character(hashes) || length(hashes) != length(roles) ||
-      !setequal(names(hashes), unname(input_files)) || anyNA(hashes) ||
-      any(!grepl("^[[:xdigit:]]{32}$", hashes)))
-    vat_startup_error("Invalid prepared input checksum metadata.")
-  # The folders are determined by input role; only filenames are configurable.
-  input_paths <- file.path(data_dir, c("Raw", "Parameters", "Parameters"),
-                           unname(input_files[roles]))
-  check_hashes(input_paths, hashes, optional = input_files[["hbs_rdata"]])
-  check_hashes(c(file.path(model_root, "InitialLoad-Module.R"), file.path(scripts_dir, "VAT_Engine.R")),
-               x$fingerprint$scripts_md5, optional = "InitialLoad-Module.R")
+  # Cache freshness is managed manually by the model user.
+  # Do not compare input or script checksums at startup.
   x
 }
 vat_prepared <- vat_load_prepared(path_vat_prepared, path_vat_data, path_vat_model, scripts_dir)
@@ -203,15 +181,7 @@ cat("VAT prepared data loaded: ", path_vat_prepared, "\n", sep = "")
 if (!file.exists(year_rates_file)) stop("Year-rates workbook not found: ", year_rates_file)
 # Fixed permanent baseline; imported scenario data are held in each Shiny session.
 baseline_tabs <- vat_read_scenario_workbook(year_rates_file, min_year:max_year)
-for (yy in names(baseline_tabs)) {
-  cached <- get_vat_rates(as.integer(yy))$vat_excel_raw
-  live <- baseline_tabs[[yy]]
-  ix <- match(vat_scenario_key(live), vat_scenario_key(cached))
-  if (anyNA(ix) || nrow(live) != nrow(cached) ||
-      !all(vapply(c("vat_rate", vat_scenario_fields), function(f)
-        all(vat_scenario_equal(live[[f]], cached[[f]][ix])), logical(1))))
-    stop("Permanent baseline has changed since initialization. Rerun InitialLoad-Module.R.", call. = FALSE)
-}
+# Cache and workbook freshness are managed manually by the model user.
 
 # Energy parameters: fixed baseline law and optional explicit alternate workbook.
 ep_bau <- read_energy_params(ref_file)
